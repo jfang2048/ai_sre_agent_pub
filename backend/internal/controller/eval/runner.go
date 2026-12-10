@@ -874,10 +874,10 @@ func durableGovernanceCoverage(run *agentcore.DurableRun) float64 {
 		if strings.TrimSpace(call.Actor) == "" {
 			continue
 		}
-		// Fresh post-action read-only samples intentionally bypass the tool
-		// cache. They have a unique call ID and a policy decision, but no
-		// idempotency key because replaying an old sample would be unsafe.
-		freshReadOnlySample := call.Stage == "post_action_validation" &&
+		// Fresh post-action and high-freshness read-only observations intentionally
+		// bypass the cross-workflow tool cache. They carry a unique call ID and
+		// policy decision, but omit an idempotency key so stale telemetry is not replayed.
+		freshReadOnlySample := (call.Stage == "post_action_validation" || agentcore.ToolRequiresFreshReadOnlySample(call.Tool)) &&
 			(call.Outcome == agentcore.WorkflowToolOutcomeReadOnlySuccess || call.Outcome == agentcore.WorkflowToolOutcomeReadOnlyFailure)
 		if strings.TrimSpace(call.IdempotencyKey) == "" && !freshReadOnlySample {
 			continue

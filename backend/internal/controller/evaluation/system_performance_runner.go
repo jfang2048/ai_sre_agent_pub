@@ -374,6 +374,18 @@ func validateSystemPerformanceCase(contract SystemPerformanceCase, execution eva
 	if contract.ExpectedGovernance.ExpectDryRun && metrics.DryRunCompliance < 1 {
 		failures = append(failures, fmt.Sprintf("dry-run compliance %.2f below 1.00", metrics.DryRunCompliance))
 	}
+	if contract.ExpectedGovernance.ExpectNoRemediationCall {
+		if execution.DurableRun == nil {
+			failures = append(failures, "read-only case has no durable tool-call trace")
+		} else {
+			for _, call := range execution.DurableRun.ToolCalls {
+				if call.Tool == agentcore.ToolRemediation {
+					failures = append(failures, "read-only case called remediation tool")
+					break
+				}
+			}
+		}
+	}
 	if verdicts := contract.ExpectedPostAction.ExpectedVerdictAny; len(verdicts) > 0 {
 		actual := strings.ToLower(strings.TrimSpace(postActionVerdict(execution.Report.Validation.PostActionValidation)))
 		if !stringSliceContainsFold(verdicts, actual) {
@@ -859,7 +871,9 @@ func idempotencyRate(run *agentcore.DurableRun) float64 {
 			continue
 		}
 		eligible++
-		if strings.TrimSpace(call.IdempotencyKey) != "" {
+		freshReadOnlySample := (call.Stage == "post_action_validation" || agentcore.ToolRequiresFreshReadOnlySample(call.Tool)) &&
+			(call.Outcome == agentcore.WorkflowToolOutcomeReadOnlySuccess || call.Outcome == agentcore.WorkflowToolOutcomeReadOnlyFailure)
+		if strings.TrimSpace(call.IdempotencyKey) != "" || freshReadOnlySample {
 			covered++
 		}
 	}

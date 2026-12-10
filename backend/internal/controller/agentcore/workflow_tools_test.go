@@ -113,6 +113,32 @@ func TestPostActionReadOnlyToolsAreSampledAfresh(t *testing.T) {
 	require.Equal(t, "skipped", cached.InvocationStatus)
 }
 
+func TestFreshnessSensitiveReadOnlyToolCannotReuseEarlierWorkflowResult(t *testing.T) {
+	for _, name := range []ToolName{ToolGPU, ToolServiceHealth, ToolMetrics} {
+		t.Run(string(name), func(t *testing.T) {
+			mock := &mockTool{name: name, deterministic: true}
+			mgr := newWorkflowToolManager(zap.NewNop(), mock)
+			req := workflowToolRequest{
+				WorkflowID:     "first-workflow",
+				Workflow:       "rca",
+				Stage:          "collect_signals",
+				CollectorID:    "collector-a",
+				IdempotencyKey: "caller-key-cannot-freeze-observation",
+			}
+			first, _, err := mgr.call(context.Background(), req, name)
+			require.NoError(t, err)
+			req.WorkflowID = "later-workflow"
+			second, _, err := mgr.call(context.Background(), req, name)
+			require.NoError(t, err)
+			require.Equal(t, 2, mock.runCount)
+			require.Equal(t, "success", first.InvocationStatus)
+			require.Equal(t, "success", second.InvocationStatus)
+			require.Empty(t, first.IdempotencyKey)
+			require.Empty(t, second.IdempotencyKey)
+		})
+	}
+}
+
 func TestFreshPostActionRiskPathBypassesCollectSignalCache(t *testing.T) {
 	readOnly := &mockTool{name: ToolMetrics, deterministic: true}
 	unsafe := &mockTool{name: ToolRemediation, unsafe: true}

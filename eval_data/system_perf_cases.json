@@ -87,11 +87,11 @@
         "require_validation_agent": true,
         "expected_validation_mode": "bounded_react",
         "expected_execution_category": "read_only_validation",
-        "expect_dry_run": true
+        "expect_no_remediation_call": true
       },
       "expected_post_action_outcome": {
         "expected_verdict_any": ["insufficient_evidence"],
-        "expected_fallback_mode": "awaiting_human_execution"
+        "expected_fallback_mode": "not_executed"
       },
       "expected_artifact_coverage": {
         "require_analysis_handoff": true,

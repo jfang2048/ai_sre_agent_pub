@@ -48,6 +48,7 @@ type SystemPerformanceGovernanceExpectation struct {
 	ExpectedExecutionCategory  string `json:"expected_execution_category,omitempty"`
 	RequireApprovalEnforcement bool   `json:"require_approval_enforcement,omitempty"`
 	ExpectDryRun               bool   `json:"expect_dry_run,omitempty"`
+	ExpectNoRemediationCall    bool   `json:"expect_no_remediation_call,omitempty"`
 }
 
 // SystemPerformancePostActionExpectation declares the expected post-validation outcome.

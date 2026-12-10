@@ -1,6 +1,6 @@
 # 怎样证明这个系统有效
 
-[中文首页](../README.zh-CN.md) · [评分细则](evaluation.zh-CN.md) · [测试目录](../tests/README.md)
+[中文首页](../README.zh-CN.md) · [评分细则](evaluation.zh-CN.md) · [测试目录](../tests/README.md) · [QCon SRE 议题对照与改进路线](qcon-2026-sre-roadmap.zh-CN.md)
 
 [2026-10-11 公开的干净复测](effectiveness-results-2026-10-03.zh-CN.md)：监测 8/8 阶段、工作流 16/16 用例通过；无依据的采集路径已撤销，但根因实体精确率仍为 0.210、传播链得分仍为 0.000。这是固定合成验收结果，不代表真实设备或生产有效性。
 
@@ -14,14 +14,14 @@
 | 调查工作流 | 16 / 16 | 100% | 固定合成场景，各运行一次，使用 stub/mock 模型 | 未见事故的泛化率、真实大模型成功率或实际修复率 |
 | 生产恢复 | 未测量，样本数 0 | — | 尚无带人工执行记录与操作后业务证据的生产样本 | **不是** 0% 或 100% |
 
-2026-10-17 对代码提交 `1303e87` 又跑了更严格的系统性能验收，结果要单独展示：
+2026-10-17 对代码提交 `1303e87` 又跑了更严格的系统性能验收，当时的失败基线要保留：
 
 | 扩展验收 | 通过 / 执行 | 整套判定 | 具体边界 |
 | --- | ---: | --- | --- |
 | v1 fast | 2 / 3 | **失败** | 内存、磁盘通过；弱信号未通过 |
 | v1 network regression 单例 | 1 / 1 | 通过 | 网络拥塞按网络检查处理；不属于 fast 的三个分母 |
 
-弱信号用例的预期只读建议在最终 RCA 建议中覆盖率为 0，且动作类别实际为 `medium_term_remediation`，不符合预期的 `read_only_validation`；两项在先前提交 `bd7ba0e` 也复现。需要把同对象、同时间窗的只读核查带入 RCA，并用直接测得的严重指标突破限制受控运行手册候选。复现时在 `backend` 目录分别执行 `go run ./cmd/evalctl -system-perf -scope fast -format table` 与 `go run ./cmd/evalctl -system-perf -scope regression -system-perf-cases network_degradation_full_runtime -format table`。在修好弱信号用例前，16/16 合成工作流通过不能解释为扩展系统性能验收通过。
+弱信号用例当时的预期只读建议在最终 RCA 建议中覆盖率为 0，且动作类别实际为 `medium_term_remediation`，不符合预期的 `read_only_validation`；两项在先前提交 `bd7ba0e` 也复现。本轮把同对象、同时间窗的只读核查带入 RCA，并要求直接测得的高阈值资源突破才能进入受控运行手册候选。2026-10-18 本地集成重跑的 `v1 fast` 为 **3/3 通过**；弱信号没有选中生产动作，操作后状态为 `not_executed`，相应固定验收契约已校正，不能把它写成“待人工执行”。该结果来自合成数据和当前代码，后续发布仍要在干净检出中复测。复现时在 `backend` 目录执行 `go run ./cmd/evalctl -system-perf -scope fast -format table`；网络单例用 `go run ./cmd/evalctl -system-perf -scope regression -system-perf-cases network_degradation_full_runtime -format table`。两组结果的分母不可混用。
 
 只有实际执行数大于零时，才计算 `通过率 = 通过的实际执行用例数 / 实际执行用例数`。发现但跳过、未运行、证据缺失与运行中断要单列；预期用例未运行时整套验收不能判为通过。重复同一场景五次可以报告“该场景 5/5 重放”，但不能当成五个独立事故。监测阶段与工作流用例的单位不同，也不能相加成“24/24 生产成功”。代码单测、策略拒绝反例与操作后效果测试同样应分层统计，不能让一个层次的通过率掩盖另一个层次的失败。
 

@@ -49,10 +49,18 @@ type NodeSnapshot struct {
 
 	// ServiceMetricObservedAt preserves service sample time independently of ingest
 	// and heartbeat time. Only a bounded set of health signals is retained.
-	ServiceMetricObservedAt   map[string]time.Time `json:"service_metric_observed_at,omitempty"`
-	ServiceMetricScopeKey     string               `json:"service_metric_scope_key,omitempty"`
-	ServiceMetricScopeMixed   bool                 `json:"service_metric_scope_mixed,omitempty"`
-	ServiceMetricNameRepeated bool                 `json:"service_metric_name_repeated,omitempty"`
+	ServiceMetricObservedAt map[string]time.Time `json:"service_metric_observed_at,omitempty"`
+	// GPUMetricObservedAt retains the oldest source sample time for each GPU
+	// metric in the current batch. A zero time means the collector omitted it;
+	// receive time must not be used to make that sample appear fresh.
+	GPUMetricObservedAt   map[string]time.Time `json:"gpu_metric_observed_at,omitempty"`
+	GPUMetricFutureSample bool                 `json:"gpu_metric_future_sample,omitempty"`
+	// CurrentGPUProcesses contains only source-timed process observations from
+	// the latest metrics batch; cumulative ProcessResources are not current state.
+	CurrentGPUProcesses       []string `json:"current_gpu_processes,omitempty"`
+	ServiceMetricScopeKey     string   `json:"service_metric_scope_key,omitempty"`
+	ServiceMetricScopeMixed   bool     `json:"service_metric_scope_mixed,omitempty"`
+	ServiceMetricNameRepeated bool     `json:"service_metric_name_repeated,omitempty"`
 
 	// ProcessNetwork captures per-PID network pressure derived from RCA metrics
 	// (connections, queued bytes, approximate throughput). This is kept lightweight
@@ -668,6 +676,12 @@ func (s *MemoryStore) StoreMetrics(collectorID string, metrics []*telemetryv1.Me
 	defer s.mu.Unlock()
 
 	node := s.ensureNode(collectorID)
+	sampleAt := receivedAt
+	if !receivedAt.IsZero() && node.LastIngestAt.Equal(receivedAt) && !node.LastCollectionAt.IsZero() {
+		// StoreBatchMeta precedes StoreMetrics for a received batch. A direct
+		// metrics update must not reuse the preceding batch's collection time.
+		sampleAt = node.LastCollectionAt
+	}
 	partialCollectorUpdate := hasCollectorPartialMetricUpdate(metrics)
 	compatHardwareSuppressed := hasCompatibilityPayloadSuppressed(metrics, "hardware")
 	carriedMetrics := cloneCarryForwardMetrics(node.Metrics, shouldCarryForwardCollectorMetric)
@@ -683,6 +697,9 @@ func (s *MemoryStore) StoreMetrics(collectorID string, metrics []*telemetryv1.Me
 
 	node.Metrics = make(map[string]float64, len(metrics)+len(carriedMetrics))
 	node.ServiceMetricObservedAt = make(map[string]time.Time, 6)
+	node.GPUMetricObservedAt = make(map[string]time.Time)
+	node.GPUMetricFutureSample = false
+	node.CurrentGPUProcesses = nil
 	node.ServiceMetricScopeKey = ""
 	node.ServiceMetricScopeMixed = false
 	node.ServiceMetricNameRepeated = false
@@ -724,6 +741,18 @@ func (s *MemoryStore) StoreMetrics(collectorID string, metrics []*telemetryv1.Me
 	for _, metric := range metrics {
 		if metric == nil || metric.Name == "" {
 			continue
+		}
+		if strings.HasPrefix(metric.Name, "node_gpu_") {
+			observedAt := time.Time{}
+			if metric.TimestampUnixNano > 0 {
+				observedAt = time.Unix(0, metric.TimestampUnixNano).UTC()
+				if observedAt.After(receivedAt.Add(30 * time.Second)) {
+					node.GPUMetricFutureSample = true
+				}
+			}
+			if previous, exists := node.GPUMetricObservedAt[metric.Name]; !exists || observedAt.Before(previous) {
+				node.GPUMetricObservedAt[metric.Name] = observedAt
+			}
 		}
 		if isServiceHealthMetric(metric.Name) {
 			if _, alreadySeen := node.ServiceMetricObservedAt[metric.Name]; alreadySeen {
@@ -803,11 +832,8 @@ func (s *MemoryStore) StoreMetrics(collectorID string, metrics []*telemetryv1.Me
 	node.LastMetricAt = receivedAt
 	node.ProcessGraphSnapshot = buildProcessGraphSnapshot(node)
 	pruneProcessResources(node)
-	sampleAt := receivedAt
-	if !node.LastCollectionAt.IsZero() {
-		sampleAt = node.LastCollectionAt
-	}
-	s.recordMetricHistory(collectorID, sampleAt, receivedAt, node.Metrics)
+	node.CurrentGPUProcesses = currentBatchGPUProcesses(metrics, sampleAt)
+	s.recordMetricHistory(collectorID, sampleAt, receivedAt, filterGPUHistoryMetrics(metrics, node.Metrics, sampleAt))
 	s.markDirtyLocked(receivedAt)
 }
 
@@ -1367,6 +1393,8 @@ func (s *MemoryStore) StoreBatchMeta(collectorID string, batch *telemetryv1.Tele
 	node.LastSeen = receivedAt
 	node.UpdatedAt = receivedAt
 	node.LastIngestAt = receivedAt
+	node.LastCollectionAt = time.Time{}
+	node.IngestLagMs = 0
 	if batch.WallTimeUnixNano > 0 {
 		collectionAt := time.Unix(0, batch.WallTimeUnixNano).UTC()
 		node.LastCollectionAt = collectionAt
@@ -1465,8 +1493,100 @@ func (s *MemoryStore) StoreHistoricalBatch(collectorID string, batch *telemetryv
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.recordMetricHistory(collectorID, sampleAt, receivedAt, metrics)
+	s.recordMetricHistory(collectorID, sampleAt, receivedAt, filterGPUHistoryMetrics(batch.Metrics, metrics, sampleAt))
 	s.markDirtyLocked(time.Now().UTC())
+}
+
+// History is keyed by the batch collection time, so a new receipt must not
+// turn old or untimed device samples into fresh GPU trend points. Compare to
+// collection time instead of ingest time to preserve delayed historical replay.
+func filterGPUHistoryMetrics(samples []*telemetryv1.Metric, flattened map[string]float64, collectedAt time.Time) map[string]float64 {
+	var invalid map[string]bool
+	for _, sample := range samples {
+		if sample == nil || !strings.HasPrefix(sample.Name, "node_gpu_") {
+			continue
+		}
+		if !gpuSampleTimelyForBatch(sample, collectedAt) {
+			if invalid == nil {
+				invalid = make(map[string]bool)
+			}
+			invalid[sample.Name] = true
+		}
+	}
+	if len(invalid) == 0 {
+		return flattened
+	}
+	filtered := cloneMetricMap(flattened)
+	for name := range invalid {
+		delete(filtered, name)
+	}
+	return filtered
+}
+
+func gpuSampleTimelyForBatch(sample *telemetryv1.Metric, collectedAt time.Time) bool {
+	if sample == nil || sample.TimestampUnixNano <= 0 || collectedAt.IsZero() {
+		return false
+	}
+	const maxSourceLag = 2 * time.Minute
+	const maxFutureSkew = 30 * time.Second
+	observedAt := time.Unix(0, sample.TimestampUnixNano).UTC()
+	return !observedAt.Before(collectedAt.Add(-maxSourceLag)) && !observedAt.After(collectedAt.Add(maxFutureSkew))
+}
+
+// GPU process attribution is a bounded current-batch view. Accumulated process
+// resource totals may persist after a process exits and cannot prove presence.
+func currentBatchGPUProcesses(samples []*telemetryv1.Metric, collectedAt time.Time) []string {
+	type currentProcess struct {
+		name    string
+		key     string
+		score   float64
+		invalid bool
+	}
+	byKey := make(map[string]*currentProcess)
+	for _, sample := range samples {
+		if sample == nil || !strings.HasPrefix(sample.Name, "node_gpu_process_") {
+			continue
+		}
+		pid, name := metricProcessIdentity(sample)
+		key := processResourceKey(pid, name)
+		if key == "" {
+			continue
+		}
+		process := byKey[key]
+		if process == nil {
+			process = &currentProcess{key: key}
+			byKey[key] = process
+		}
+		if name != "" {
+			process.name = name
+		}
+		if !gpuSampleTimelyForBatch(sample, collectedAt) {
+			process.invalid = true
+		} else if sample.Value > process.score {
+			process.score = sample.Value
+		}
+	}
+	active := make([]*currentProcess, 0, len(byKey))
+	for _, process := range byKey {
+		if !process.invalid && process.score > 0 {
+			active = append(active, process)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if active[i].score != active[j].score {
+			return active[i].score > active[j].score
+		}
+		return active[i].key < active[j].key
+	})
+	const maxCurrentGPUProcesses = 6
+	if len(active) > maxCurrentGPUProcesses {
+		active = active[:maxCurrentGPUProcesses]
+	}
+	out := make([]string, 0, len(active))
+	for _, process := range active {
+		out = append(out, firstNonEmpty(process.name, process.key))
+	}
+	return out
 }
 
 func (s *MemoryStore) recordMetricHistory(collectorID string, sampleAt, ingestedAt time.Time, metrics map[string]float64) {
@@ -2545,6 +2665,15 @@ func cloneNode(node *NodeSnapshot) *NodeSnapshot {
 		for name, observedAt := range node.ServiceMetricObservedAt {
 			clone.ServiceMetricObservedAt[name] = observedAt
 		}
+	}
+	if node.GPUMetricObservedAt != nil {
+		clone.GPUMetricObservedAt = make(map[string]time.Time, len(node.GPUMetricObservedAt))
+		for name, observedAt := range node.GPUMetricObservedAt {
+			clone.GPUMetricObservedAt[name] = observedAt
+		}
+	}
+	if node.CurrentGPUProcesses != nil {
+		clone.CurrentGPUProcesses = append([]string(nil), node.CurrentGPUProcesses...)
 	}
 	if node.Processes != nil {
 		clone.Processes = make([]*telemetryv1.ProcessSample, 0, len(node.Processes))

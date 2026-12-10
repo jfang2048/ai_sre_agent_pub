@@ -221,7 +221,7 @@ func NewWorkflowEngineFromConfig(cfg WorkflowConfig, store *ingest.MemoryStore, 
 		&serviceHealthTool{store: store, maxAge: cfg.MaxTelemetryAge},
 		&securityCheckTool{store: store, index: idx},
 		&ebpfQueryTool{store: store},
-		&gpuQueryTool{store: store},
+		&gpuQueryTool{store: store, maxAge: cfg.MaxTelemetryAge},
 		&securityGraphTool{store: store},
 		&processLineageTool{store: store},
 		&kubernetesResourceTool{store: store},
@@ -4698,20 +4698,26 @@ func (e *WorkflowEngine) stepCollectEvidence(_ context.Context, state *workflowS
 			Timestamp:  state.now,
 		})
 	}
-	for metric, value := range state.gpu.Metrics {
-		evidence = append(evidence, RCAEvidence{
-			ID:         fmt.Sprintf("ev-gpu-%s", sanitizeID(metric)),
-			Kind:       "gpu_metric",
-			Source:     "gpu_query",
-			Scope:      "gpu",
-			Entity:     firstNonEmpty(state.collectorID, "fleet"),
-			Summary:    fmt.Sprintf("%s = %.2f", metric, value),
-			MetricName: metric,
-			Value:      value,
-			Timestamp:  state.now,
-		})
-		if len(state.gpu.Metrics) > 6 && len(evidence) >= 32 {
-			break
+	if state.gpu.Fresh {
+		for metric, value := range state.gpu.Metrics {
+			observedAt := state.gpu.MetricObservedAt[metric]
+			if observedAt.IsZero() {
+				continue // An analysis timestamp cannot stand in for a missing source sample time.
+			}
+			evidence = append(evidence, RCAEvidence{
+				ID:         fmt.Sprintf("ev-gpu-%s", sanitizeID(metric)),
+				Kind:       "gpu_metric",
+				Source:     "gpu_query",
+				Scope:      "gpu",
+				Entity:     firstNonEmpty(state.collectorID, "fleet"),
+				Summary:    fmt.Sprintf("%s = %.2f", metric, value),
+				MetricName: metric,
+				Value:      value,
+				Timestamp:  observedAt,
+			})
+			if len(state.gpu.Metrics) > 6 && len(evidence) >= 32 {
+				break
+			}
 		}
 	}
 
@@ -4871,6 +4877,7 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 	if state == nil {
 		return recs
 	}
+	weakCorrelation := weakSignalNeedsReadOnlyValidation(state)
 	for _, hypothesis := range state.hypotheses {
 		checks := append([]string{}, checksForHypothesis(hypothesis.Title)...)
 		checks = append(checks, hypothesis.RecommendedActions...)
@@ -4891,6 +4898,43 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 			priorityForConfidence(hypothesis.Confidence),
 			hypothesis.Confidence,
 			append([]string(nil), hypothesis.EvidenceIDs...),
+		))
+	}
+	if weakCorrelation {
+		clusterExplanation := "moderate signals have not yet been shown to overlap in one collector and time window"
+		clusterScore := 0.0
+		var clusterEvidenceIDs []string
+		if len(state.cooccurrences) > 0 {
+			cluster := state.cooccurrences[0]
+			clusterExplanation = firstNonEmpty(cluster.Explanation, cluster.ActionableCause, clusterExplanation)
+			clusterScore = cluster.CombinedScore
+			if cluster.ID != "" {
+				clusterEvidenceIDs = []string{cluster.ID}
+			}
+		}
+		checks := []string{
+			"verify that the same signals overlap in the same collector and time window",
+			"confirm the shared entity or service is also the top offender before escalating",
+		}
+		if hasRecentRolloutEvidence(state) {
+			checks = append(checks, "compare the weak-signal window against the latest rollout or config change")
+		}
+		recs = append(recs, recommendationFromFields(
+			"rca-weak-signal-correlation",
+			"immediate_investigation",
+			"medium",
+			"Validate weak signals before choosing a runbook",
+			clusterExplanation,
+			firstNonEmpty(state.collectorID, "fleet"),
+			checks,
+			true, true, false, true,
+			"read-only correlation validation",
+			"",
+			"co-moving moderate signals are hypotheses, not proof of a safe remediation target",
+			"separates a shared cause from coincident drift before an operator changes production state",
+			"medium",
+			clamp01(clusterScore),
+			clusterEvidenceIDs,
 		))
 	}
 
@@ -4914,7 +4958,7 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 		))
 	}
 
-	if len(state.incident.ImpactedScope) > 0 && state.incident.Confidence >= 0.55 && incidentSeverity(state.incident.GroupedSignals, state.incident.Severity) != "low" {
+	if !weakCorrelation && len(state.incident.ImpactedScope) > 0 && state.incident.Confidence >= 0.55 && incidentSeverity(state.incident.GroupedSignals, state.incident.Severity) != "low" {
 		recs = append(recs, recommendationFromFields(
 			"rca-contain-1",
 			"probable_containment",
@@ -4935,6 +4979,12 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 	}
 	if len(state.changeLinks) > 0 {
 		top := state.changeLinks[0]
+		changeChecks := []string{"confirm exact rollout/config/driver delta", "compare with previous revision", "prepare the rollback path before executing any reversal"}
+		rollbackHint := rollbackHintForChangeCategory(top.Category)
+		if weakCorrelation {
+			changeChecks = []string{"confirm exact rollout/config/driver delta", "compare the same collector and time window with the previous revision"}
+			rollbackHint = "read-only change comparison"
+		}
 		recs = append(recs, recommendationFromFields(
 			"rca-change-link",
 			"immediate_investigation",
@@ -4942,9 +4992,9 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 			fmt.Sprintf("Validate the recent %s change before broader remediation", top.Category),
 			firstNonEmpty(top.ImpactSummary, top.Summary),
 			firstNonEmpty(top.Scope, state.collectorID, "fleet"),
-			[]string{"confirm exact rollout/config/driver delta", "compare with previous revision", "prepare the rollback path before executing any reversal"},
-			false, true, true, true,
-			rollbackHintForChangeCategory(top.Category),
+			changeChecks,
+			weakCorrelation, true, !weakCorrelation, true,
+			rollbackHint,
 			"recent operational changes can be causal and need approval-aware rollback planning",
 			"temporal adjacency and scope overlap make the recent change a plausible trigger",
 			"narrows the highest-value containment path without skipping verification",
@@ -4993,6 +5043,9 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 		))
 	}
 	for i, hit := range state.retrievedRunbooks {
+		if weakCorrelation {
+			break
+		}
 		if state.incident.Confidence < 0.55 && severityRank(incidentSeverity(state.incident.GroupedSignals, state.incident.Severity)) < severityRank("high") {
 			break
 		}
@@ -5056,6 +5109,61 @@ func buildRCARecommendations(state *workflowState) []WorkflowRecommendation {
 		recs = recs[:12]
 	}
 	return recs
+}
+
+// A burst of severe logs can raise incident severity even when resource
+// signals are moderate and their overlap is unproven. Keep multi-domain weak
+// signals in evidence collection until a direct hard threshold is seen.
+func weakSignalNeedsReadOnlyValidation(state *workflowState) bool {
+	if state == nil || len(state.riskSeries) == 0 {
+		return false
+	}
+	profiles := riskSignalProfiles()
+	domains := make(map[string]struct{}, 3)
+	for _, series := range state.riskSeries {
+		if !series.Triggered || series.Key == "log_burst" {
+			continue
+		}
+		profile, ok := profiles[series.Key]
+		if !ok {
+			continue
+		}
+		if hardResourceBreachSignal(series.Key) && series.Latest >= profile.high {
+			return false
+		}
+		domains[profile.category] = struct{}{}
+	}
+	return len(domains) >= 2
+}
+
+// High utilization or service latency alone describes load or impact, not a
+// proven failing component. Only direct fault or pressure signals may lift the
+// weak-signal read-only guard to an approval-gated action candidate.
+func hardResourceBreachSignal(key string) bool {
+	switch key {
+	case "memory_pressure", "memory_leak_rate", "io_latency", "io_pressure", "retransmit_ratio", "softnet_drop", "cpu_throttle_ratio", "gpu_temperature", "gpu_memory_pressure":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasRecentRolloutEvidence(state *workflowState) bool {
+	if state == nil {
+		return false
+	}
+	for _, deploy := range state.logsData.RecentDeploys {
+		if strings.TrimSpace(deploy) != "" {
+			return true
+		}
+	}
+	for _, link := range state.changeLinks {
+		change := strings.ToLower(link.Category + " " + link.Summary + " " + link.HypothesisHint)
+		if strings.Contains(change, "deploy") || strings.Contains(change, "rollout") {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *WorkflowEngine) stepRCARecommendations(_ context.Context, state *workflowState) error {

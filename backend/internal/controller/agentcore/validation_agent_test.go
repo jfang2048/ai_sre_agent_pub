@@ -328,8 +328,16 @@ func TestSceneValidationRequiresObservedFamilySignal(t *testing.T) {
 			data: gpuToolData{Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 10}, Bottleneck: "no dominant gpu bottleneck"}, want: ValidationVerdictInsufficientEvidence,
 		},
 		{
+			name: "fresh idle gpu with old process attribution", family: SceneFamilyGPUInference, tool: ToolGPU,
+			data: gpuToolData{Fresh: true, Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 10}, TopProcesses: []string{"old-worker"}, Bottleneck: "no dominant gpu bottleneck"}, want: ValidationVerdictInsufficientEvidence,
+		},
+		{
 			name: "gpu pressure", family: SceneFamilyGPUInference, tool: ToolGPU,
-			data: gpuToolData{Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 95}, Bottleneck: "gpu compute saturation"}, want: ValidationVerdictPartiallySupported,
+			data: gpuToolData{Fresh: true, Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 95}, Bottleneck: "gpu compute saturation"}, want: ValidationVerdictPartiallySupported,
+		},
+		{
+			name: "stale gpu pressure", family: SceneFamilyGPUInference, tool: ToolGPU,
+			data: gpuToolData{Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 95}, Bottleneck: "gpu compute saturation"}, want: ValidationVerdictInsufficientEvidence,
 		},
 		{
 			name: "gpu saturation alone is not collective evidence", family: SceneFamilyGPUTrainingOrCollective, tool: ToolGPU,
@@ -341,7 +349,11 @@ func TestSceneValidationRequiresObservedFamilySignal(t *testing.T) {
 		},
 		{
 			name: "collective signal", family: SceneFamilyGPUTrainingOrCollective, tool: ToolGPU,
-			data: gpuToolData{Metrics: map[string]float64{"node_gpu_collective_wait_percent": 20}}, want: ValidationVerdictPartiallySupported,
+			data: gpuToolData{Fresh: true, Metrics: map[string]float64{"node_gpu_collective_wait_percent": 20}}, want: ValidationVerdictPartiallySupported,
+		},
+		{
+			name: "stale collective signal", family: SceneFamilyGPUTrainingOrCollective, tool: ToolGPU,
+			data: gpuToolData{Metrics: map[string]float64{"node_gpu_collective_wait_percent": 20}}, want: ValidationVerdictInsufficientEvidence,
 		},
 		{
 			name: "stale cpu pressure", family: SceneFamilyResourceContention, tool: ToolMetrics,
@@ -385,12 +397,23 @@ func TestGPUOperationalObservationNeedsActualAnomaly(t *testing.T) {
 	target := ValidationTarget{Type: ValidationTargetHypothesis, ID: "gpu-pressure"}
 	for _, data := range []gpuToolData{
 		{Summary: "gpu telemetry unavailable", Bottleneck: "no dominant gpu bottleneck"},
-		{Summary: "gpu idle", Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 10}, Bottleneck: "no dominant gpu bottleneck"},
+		{Summary: "gpu idle", Fresh: true, Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 10}, Bottleneck: "no dominant gpu bottleneck"},
+		{Summary: "gpu idle with stale process", Fresh: true, Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 10}, TopProcesses: []string{"old-worker"}, Bottleneck: "no dominant gpu bottleneck"},
+		{Summary: "gpu pressure from stale metrics", Metrics: map[string]float64{"node_gpu_utilization_sm_avg_percent": 95}, Bottleneck: "gpu compute saturation"},
 	} {
 		_, verdict, _, supporting, _ := assessOperationalObservation(target, ToolGPU, workflowToolResult{Summary: data.Summary, Data: data}, []string{"tool-call-1"}, "collector-a")
 		require.Equal(t, ValidationVerdictInsufficientEvidence, verdict)
 		require.Empty(t, supporting)
 	}
+	fresh := gpuToolData{
+		Summary:    "gpu compute saturation",
+		Fresh:      true,
+		Metrics:    map[string]float64{"node_gpu_utilization_sm_avg_percent": 95},
+		Bottleneck: "gpu compute saturation",
+	}
+	_, verdict, _, supporting, _ := assessOperationalObservation(target, ToolGPU, workflowToolResult{Summary: fresh.Summary, Data: fresh}, []string{"tool-call-1"}, "collector-a")
+	require.Equal(t, ValidationVerdictPartiallySupported, verdict)
+	require.Equal(t, []string{"tool-call-1"}, supporting)
 }
 
 func TestCorrelatedChangeDoesNotConfirmUnrelatedRootCause(t *testing.T) {

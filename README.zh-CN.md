@@ -44,7 +44,7 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 | 部署控制器和采集器 | [部署说明](deploy/README.md) · [遥测持久化](deploy/telemetry-durability.md) |
 | 查看生产变更的执行规则 | [工具契约与执行策略](docs/operator-guide.zh-CN.md#工具契约与执行策略) |
 | 演练 Kubernetes GPU 发布与回滚 | [GPU 平台演示](examples/gpu-platform-sre/README.md) |
-| 运行评估并解读结果 | [评估指南](docs/evaluation.zh-CN.md) · [有效性验证](docs/effectiveness-validation.zh-CN.md) |
+| 运行评估并解读结果 | [评估指南](docs/evaluation.zh-CN.md) · [有效性验证](docs/effectiveness-validation.zh-CN.md) · [SRE 改进路线](docs/qcon-2026-sre-roadmap.zh-CN.md) |
 | 查源码或选择测试套件 | [源码入口](docs/operator-guide.zh-CN.md#源码入口) · [测试指南](tests/README.md) |
 | 报告漏洞或查看公开数据范围 | [安全说明](SECURITY.md) · [公开数据集](dataset/README.md) |
 

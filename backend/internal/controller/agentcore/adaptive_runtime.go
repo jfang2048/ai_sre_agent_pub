@@ -1294,11 +1294,13 @@ func normalizeToolResult(tool ToolName, result workflowToolResult, toolCallID st
 		out.NarrowsHypothesisSpace = data.Pressure
 	case gpuToolData:
 		out.StructuredFindings = compactStrings(data.Summary)
-		out.ConfidenceContribution = 0.09
+		if data.Fresh && len(data.Metrics) > 0 {
+			out.ConfidenceContribution = 0.09
+		}
 		out.AffectedScope = compactStrings(state.collectorID)
 		out.LikelyNextToolFamilies = []string{"process", "logs"}
 		out.LikelyNextChecks = compactStrings("confirm top GPU process attribution", "compare collective vs inference signals")
-		out.NarrowsHypothesisSpace = len(data.Metrics) > 0
+		out.NarrowsHypothesisSpace = data.Fresh && len(data.Metrics) > 0
 	case kubernetesResourceToolData:
 		out.StructuredFindings = compactStrings(data.Summary, data.Service, data.Workload, data.PodUID)
 		out.ConfidenceContribution = 0.06

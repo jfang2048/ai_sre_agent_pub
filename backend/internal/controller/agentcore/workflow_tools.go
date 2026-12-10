@@ -281,7 +281,7 @@ func describeWorkflowTool(tool workflowTool) WorkflowToolDescriptor {
 	case ToolGPU:
 		desc.Purpose = "Summarize GPU utilization, memory pressure, PCIe throughput, and process attribution for the selected collector."
 		desc.InputSchema = `{"collector_id":"string","window":"duration"}`
-		desc.OutputSchema = `{"summary":"string","metrics":"map[string]float64","top_processes":"[]string","bottleneck":"string"}`
+		desc.OutputSchema = `{"summary":"string","available":"bool","fresh":"bool","observed_at":"time","metric_observed_at":"map[string]time","metrics":"map[string]float64","top_processes":"[]string","bottleneck":"string"}`
 		desc.ReadOnly = true
 		desc.SupportsDryRun = true
 		desc.SupportsRollback = false
@@ -466,10 +466,10 @@ func (m *workflowToolManager) call(ctx context.Context, req workflowToolRequest,
 		return call, workflowToolResult{}, err
 	}
 	autoKeyGenerated := false
-	// Post-action evidence must be sampled anew. Reusing an earlier read-only
-	// result would turn the observation loop into repeated reads of one sample.
-	// Mutating tools retain their normal idempotency protection.
-	if req.Stage == "post_action_validation" && desc.ReadOnly {
+	// Freshness-sensitive observations must be sampled anew even across
+	// workflows. A cached "fresh" result is not evidence that the source
+	// remains fresh now. Mutating tools retain idempotency protection.
+	if desc.ReadOnly && (req.Stage == "post_action_validation" || desc.Contract.FreshnessSensitivity == "high") {
 		req.IdempotencyKey = ""
 	} else if req.IdempotencyKey == "" {
 		req.IdempotencyKey = stableWorkflowToolKey(name, req)
@@ -977,11 +977,15 @@ type knowledgeToolData struct {
 }
 
 type gpuToolData struct {
-	Summary      string
-	Metrics      map[string]float64
-	TopProcesses []string
-	Bottleneck   string
-	EvidenceIDs  []string
+	Summary          string
+	Available        bool
+	Fresh            bool
+	ObservedAt       time.Time
+	MetricObservedAt map[string]time.Time
+	Metrics          map[string]float64
+	TopProcesses     []string
+	Bottleneck       string
+	EvidenceIDs      []string
 }
 
 type knowledgeRetrievalTool struct {
@@ -2161,7 +2165,8 @@ func (t *ebpfQueryTool) Run(_ context.Context, req workflowToolRequest) (workflo
 }
 
 type gpuQueryTool struct {
-	store *ingest.MemoryStore
+	store  *ingest.MemoryStore
+	maxAge time.Duration
 }
 
 func (t *gpuQueryTool) Name() ToolName  { return ToolGPU }
@@ -2174,10 +2179,11 @@ func (t *gpuQueryTool) Unsafe() bool        { return false }
 
 func (t *gpuQueryTool) Run(_ context.Context, req workflowToolRequest) (workflowToolResult, error) {
 	data := gpuToolData{
-		Summary:      "gpu telemetry unavailable",
-		Metrics:      map[string]float64{},
-		TopProcesses: []string{},
-		EvidenceIDs:  []string{},
+		Summary:          "gpu telemetry unavailable",
+		MetricObservedAt: map[string]time.Time{},
+		Metrics:          map[string]float64{},
+		TopProcesses:     []string{},
+		EvidenceIDs:      []string{},
 	}
 	if t == nil || t.store == nil {
 		return workflowToolResult{Summary: data.Summary, Data: data}, nil
@@ -2187,6 +2193,52 @@ func (t *gpuQueryTool) Run(_ context.Context, req workflowToolRequest) (workflow
 		return workflowToolResult{Summary: data.Summary, Data: data}, nil
 	}
 
+	// Flat GPU values are usable only when every contributing sample carries
+	// a current source timestamp. A fresh batch receipt cannot refresh an old
+	// device observation, and a missing timestamp is never filled from receipt.
+	missingSourceTime := false
+	futureSourceTime := node.GPUMetricFutureSample
+	for name := range node.Metrics {
+		if !strings.HasPrefix(name, "node_gpu_") {
+			continue
+		}
+		observedAt, recorded := node.GPUMetricObservedAt[name]
+		data.MetricObservedAt[name] = observedAt
+		if !recorded || observedAt.IsZero() {
+			missingSourceTime = true
+			continue
+		}
+		if data.ObservedAt.IsZero() || observedAt.Before(data.ObservedAt) {
+			data.ObservedAt = observedAt
+		}
+		if !node.LastMetricAt.IsZero() && observedAt.After(node.LastMetricAt.Add(30*time.Second)) {
+			futureSourceTime = true
+		}
+	}
+	if len(data.MetricObservedAt) == 0 {
+		return workflowToolResult{Summary: data.Summary, Data: data}, nil
+	}
+	if missingSourceTime {
+		data.ObservedAt = time.Time{}
+		data.Summary = "gpu telemetry unavailable: metric source time is missing"
+		return workflowToolResult{Summary: data.Summary, Data: data}, nil
+	}
+	maxAge := t.maxAge
+	if maxAge <= 0 {
+		maxAge = 2 * time.Minute
+	}
+	now := time.Now().UTC()
+	age := now.Sub(data.ObservedAt)
+	if futureSourceTime || age < -30*time.Second || node.LastMetricAt.After(now.Add(30*time.Second)) {
+		data.Summary = "gpu telemetry unavailable: metric source time is in the future"
+		return workflowToolResult{Summary: data.Summary, Data: data}, nil
+	}
+	if node.LastMetricAt.IsZero() || age > maxAge {
+		data.Summary = "gpu telemetry unavailable: metric sample is stale"
+		return workflowToolResult{Summary: data.Summary, Data: data}, nil
+	}
+	data.Available = true
+	data.Fresh = true
 	for name, value := range node.Metrics {
 		if strings.HasPrefix(name, "node_gpu_") {
 			data.Metrics[name] = value

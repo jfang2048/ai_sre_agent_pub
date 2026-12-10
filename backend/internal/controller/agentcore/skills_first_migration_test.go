@@ -338,11 +338,17 @@ func TestGPUResultNormalization(t *testing.T) {
 	state := &workflowState{collectorID: "collector-gpu"}
 	normalized := normalizeToolResult(ToolGPU, workflowToolResult{
 		Summary: "gpu memory pressure",
-		Data:    gpuToolData{Summary: "gpu memory pressure", Metrics: map[string]float64{"gpu.mem": 95}},
+		Data:    gpuToolData{Summary: "gpu memory pressure", Fresh: true, Metrics: map[string]float64{"gpu.mem": 95}},
 	}, "call-gpu-1", state)
 	require.Contains(t, normalized.AffectedScope, "collector-gpu")
 	require.Contains(t, normalized.LikelyNextToolFamilies, "process")
 	require.True(t, normalized.HypothesisSpaceNarrowed)
+	stale := normalizeToolResult(ToolGPU, workflowToolResult{
+		Summary: "gpu metric sample is stale",
+		Data:    gpuToolData{Metrics: map[string]float64{"gpu.mem": 95}},
+	}, "call-gpu-2", state)
+	require.False(t, stale.HypothesisSpaceNarrowed)
+	require.Zero(t, stale.ConfidenceContribution)
 }
 
 func TestRemediationResultNormalization(t *testing.T) {

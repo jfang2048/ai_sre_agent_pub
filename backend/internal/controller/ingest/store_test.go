@@ -83,6 +83,36 @@ func TestServiceMetricSampleTimesTrackOldestPresentSampleWithoutAliasing(t *test
 	assert.Empty(t, store.Node("c-1").ServiceMetricScopeKey)
 }
 
+func TestGPUMetricSampleTimesTrackOldestSourceAndResetWithBatch(t *testing.T) {
+	store := NewMemoryStore()
+	now := time.Now().UTC()
+	old := now.Add(-10 * time.Minute)
+	store.StoreMetrics("c-1", []*telemetryv1.Metric{
+		{Name: "node_gpu_utilization_sm_avg_percent", Value: 90, TimestampUnixNano: now.UnixNano()},
+		{Name: "node_gpu_utilization_sm_avg_percent", Value: 95, TimestampUnixNano: old.UnixNano()},
+		{Name: "node_gpu_memory_used_percent", Value: 92, TimestampUnixNano: now.UnixNano()},
+		{Name: "node_gpu_memory_used_percent", Value: 94},
+	}, now)
+	snapshot := store.Node("c-1")
+	assert.True(t, old.Equal(snapshot.GPUMetricObservedAt["node_gpu_utilization_sm_avg_percent"]))
+	assert.True(t, snapshot.GPUMetricObservedAt["node_gpu_memory_used_percent"].IsZero(), "unknown source time must remain unknown after a duplicate")
+	snapshot.GPUMetricObservedAt["node_gpu_utilization_sm_avg_percent"] = now
+	assert.True(t, old.Equal(store.Node("c-1").GPUMetricObservedAt["node_gpu_utilization_sm_avg_percent"]), "node snapshots must not share mutable maps")
+
+	store.StoreMetrics("c-1", []*telemetryv1.Metric{
+		{Name: "collector_metrics_partial_update", Value: 1},
+		{Name: "node_cpu_usage_percent", Value: 50},
+	}, now)
+	assert.Empty(t, store.Node("c-1").GPUMetricObservedAt, "a partial collector update must not carry forward old GPU samples")
+	assert.False(t, store.Node("c-1").GPUMetricFutureSample)
+	assert.NotContains(t, store.Node("c-1").Metrics, "node_gpu_utilization_sm_avg_percent")
+
+	store.StoreMetrics("c-1", []*telemetryv1.Metric{
+		{Name: "node_gpu_utilization_sm_avg_percent", Value: 80, TimestampUnixNano: now.UnixNano()},
+	}, now)
+	assert.True(t, now.Equal(store.Node("c-1").GPUMetricObservedAt["node_gpu_utilization_sm_avg_percent"]))
+}
+
 func TestCloneNodeCopiesProcessesAndLogsWithoutAliasing(t *testing.T) {
 	src := &NodeSnapshot{
 		CollectorID: "c-1",

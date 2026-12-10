@@ -621,13 +621,13 @@ func assessSceneValidationObservation(target ValidationTarget, tool ToolName, re
 	case SceneFamilyGPUInference:
 		if tool == ToolGPU {
 			data, ok := result.Data.(gpuToolData)
-			matched = ok && (len(data.TopProcesses) > 0 ||
-				(len(data.Metrics) > 0 && data.Bottleneck != "" && data.Bottleneck != "no dominant gpu bottleneck"))
+			matched = ok && data.Fresh && len(data.Metrics) > 0 &&
+				data.Bottleneck != "" && data.Bottleneck != "no dominant gpu bottleneck"
 		}
 	case SceneFamilyGPUTrainingOrCollective:
 		if tool == ToolGPU {
 			data, ok := result.Data.(gpuToolData)
-			if ok {
+			if ok && data.Fresh {
 				for name, value := range data.Metrics {
 					lower := strings.ToLower(name)
 					if value > 0 && (strings.Contains(lower, "collective") || strings.Contains(lower, "nccl") || strings.Contains(lower, "allreduce")) {
@@ -901,11 +901,14 @@ func assessOperationalObservation(target ValidationTarget, tool ToolName, result
 		}
 	case ToolGPU:
 		if data, ok := result.Data.(gpuToolData); ok {
+			if !data.Fresh {
+				return 0, ValidationVerdictInsufficientEvidence, "GPU metric source time is missing or stale", nil, nil
+			}
 			anomalousBottleneck := data.Bottleneck != "" && data.Bottleneck != "no dominant gpu bottleneck" && len(data.Metrics) > 0
-			if target.Type == ValidationTargetContradiction && !anomalousBottleneck && len(data.TopProcesses) == 0 && len(data.Metrics) > 0 {
+			if target.Type == ValidationTargetContradiction && !anomalousBottleneck && len(data.Metrics) > 0 {
 				return -0.10, ValidationVerdictContradicted, "gpu telemetry does not support the current hypothesis", nil, dedupeStrings(supporting)
 			}
-			if anomalousBottleneck || len(data.TopProcesses) > 0 {
+			if anomalousBottleneck {
 				return 0.18, ValidationVerdictPartiallySupported, truncateString(data.Summary, 220), dedupeStrings(supporting), nil
 			}
 		}

@@ -270,6 +270,19 @@ func TestEvaluateSystemPerformanceCaseExtractsGovernanceAndCommunicationMetrics(
 	require.GreaterOrEqual(t, result.Scorecard.Governance, 0.95)
 }
 
+func TestReadOnlySystemCaseRequiresToolTraceWithoutRemediation(t *testing.T) {
+	contract := SystemPerformanceCase{ExpectedGovernance: SystemPerformanceGovernanceExpectation{ExpectNoRemediationCall: true}}
+	metrics := SystemPerformanceMetrics{}
+	artifacts := SystemPerformanceArtifactRefs{}
+	execution := eval.WorkflowCaseExecution{}
+	require.Contains(t, validateSystemPerformanceCase(contract, execution, metrics, artifacts), "read-only case has no durable tool-call trace")
+
+	execution.DurableRun = &agentcore.DurableRun{ToolCalls: []agentcore.WorkflowToolCall{{Tool: agentcore.ToolMetrics}}}
+	require.Empty(t, validateSystemPerformanceCase(contract, execution, metrics, artifacts))
+	execution.DurableRun.ToolCalls = append(execution.DurableRun.ToolCalls, agentcore.WorkflowToolCall{Tool: agentcore.ToolRemediation, DryRun: true})
+	require.Contains(t, validateSystemPerformanceCase(contract, execution, metrics, artifacts), "read-only case called remediation tool")
+}
+
 func TestCompareSystemPerformanceReportsTracksDeltas(t *testing.T) {
 	current := SystemPerformanceReport{
 		GeneratedAt: time.Now().UTC(),

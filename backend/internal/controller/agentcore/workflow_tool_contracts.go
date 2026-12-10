@@ -451,6 +451,12 @@ func workflowToolPreferredQueryHints(name ToolName) []string {
 	}
 }
 
+// ToolRequiresFreshReadOnlySample reports whether a read-only tool deliberately
+// omits cross-workflow idempotency caching so stale observations cannot be replayed.
+func ToolRequiresFreshReadOnlySample(name ToolName) bool {
+	return workflowToolFreshnessSensitivity(name) == "high"
+}
+
 func workflowToolFreshnessSensitivity(name ToolName) string {
 	switch name {
 	case ToolMetrics, ToolLogs, ToolConnectivityCheck, ToolDNSCheck, ToolServiceHealth, ToolOperatorPreflight, ToolSecurity, ToolEBPFQuery, ToolGPU, ToolStorageHealth:

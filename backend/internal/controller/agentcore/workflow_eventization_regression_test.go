@@ -247,6 +247,97 @@ func TestContainmentRecommendationRequiresSufficientIncidentConfidence(t *testin
 	t.Fatal("high-severity incidents should retain guarded runbook guidance")
 }
 
+func TestWeakCorrelatedSignalsKeepRCAReadOnlyDespiteSevereLog(t *testing.T) {
+	state := &workflowState{
+		collectorID: "collector-a",
+		cooccurrences: []JointRiskCooccurrence{{
+			ID: "co-cpu-io", Explanation: "CPU and IO co-move", CombinedScore: 0.48,
+		}},
+		riskSeries: []RiskSeries{
+			{Key: "cpu_pressure", Latest: 74, Triggered: true},
+			{Key: "io_latency", Latest: 40, Triggered: true},
+			{Key: "retransmit_ratio", Latest: 0.013, Triggered: true},
+			{Key: "log_burst", Latest: 60, Triggered: true},
+		},
+		logsData: logsToolData{RecentDeploys: []string{"checkout-v3"}},
+		incident: IncidentSynthesis{
+			Severity: "high", Confidence: 0.7, ImpactedScope: []string{"service/checkout"},
+			GroupedSignals: []IncidentGroupedSignal{{Source: "logs", Severity: "high"}},
+		},
+		changeLinks:       []RCAChangeLink{{Category: "deployment", Summary: "checkout-v3 rollout"}},
+		retrievedRunbooks: []RetrievedDocumentEvidence{{Title: "Network Degradation Runbook"}},
+	}
+
+	require.True(t, weakSignalNeedsReadOnlyValidation(state))
+	recs := buildRCARecommendations(state)
+	require.NotEmpty(t, recs)
+	allChecks := make([]string, 0)
+	for _, rec := range recs {
+		allChecks = append(allChecks, rec.Checks...)
+		require.NotEqual(t, "probable_containment", rec.Category)
+		require.NotEqual(t, "medium_term_remediation", rec.Category)
+		require.True(t, rec.Safe, "moderate correlated signals are not enough to nominate a production action: %s", rec.ID)
+	}
+	require.Contains(t, allChecks, "verify that the same signals overlap in the same collector and time window")
+	require.Contains(t, allChecks, "compare the weak-signal window against the latest rollout or config change")
+	require.Empty(t, buildActionCandidates(&workflowState{recommendation: recs, incident: state.incident}), "read-only RCA guidance should not become a guarded action candidate")
+
+	state.logsData.RecentDeploys = nil
+	state.changeLinks = nil
+	recs = buildRCARecommendations(state)
+	allChecks = nil
+	for _, rec := range recs {
+		allChecks = append(allChecks, rec.Checks...)
+		require.NotEqual(t, "medium_term_remediation", rec.Category)
+	}
+	require.NotContains(t, allChecks, "compare the weak-signal window against the latest rollout or config change", "do not invent rollout evidence")
+	state.riskSeries[0].Latest = 95
+	state.riskSeries = append(state.riskSeries, RiskSeries{Key: "service_latency", Latest: 500, Triggered: true})
+	require.True(t, weakSignalNeedsReadOnlyValidation(state), "high service latency or utilization alone does not prove a resource fault")
+	state.cooccurrences = nil
+	require.True(t, weakSignalNeedsReadOnlyValidation(state), "unproven overlap must not lift the read-only guard")
+	recs = buildRCARecommendations(state)
+	allChecks = nil
+	for _, rec := range recs {
+		allChecks = append(allChecks, rec.Checks...)
+		require.NotEqual(t, "probable_containment", rec.Category)
+		require.NotEqual(t, "medium_term_remediation", rec.Category)
+	}
+	require.Contains(t, allChecks, "verify that the same signals overlap in the same collector and time window")
+}
+
+func TestHardResourceBreachRetainsGuardedRunbookGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		key    string
+		latest float64
+	}{
+		{name: "memory", key: "memory_pressure", latest: 93},
+		{name: "storage", key: "io_latency", latest: 90},
+		{name: "network", key: "retransmit_ratio", latest: 0.045},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &workflowState{
+				cooccurrences: []JointRiskCooccurrence{{ID: "co-1"}},
+				riskSeries: []RiskSeries{
+					{Key: "cpu_pressure", Latest: 74, Triggered: true},
+					{Key: "service_latency", Latest: 310, Triggered: true},
+					{Key: tc.key, Latest: tc.latest, Triggered: true},
+				},
+				incident:          IncidentSynthesis{Severity: "high", GroupedSignals: []IncidentGroupedSignal{{Severity: "high"}}},
+				retrievedRunbooks: []RetrievedDocumentEvidence{{Title: "Matching Runbook"}},
+			}
+			require.False(t, weakSignalNeedsReadOnlyValidation(state))
+			for _, rec := range buildRCARecommendations(state) {
+				if rec.Category == "medium_term_remediation" {
+					return
+				}
+			}
+			t.Fatal("hard resource breach should retain approval-gated runbook guidance")
+		})
+	}
+}
+
 func TestStructuredRCADoesNotClaimRootCauseBelowConfidenceThreshold(t *testing.T) {
 	state := &workflowState{
 		collectorID: "collector-a",

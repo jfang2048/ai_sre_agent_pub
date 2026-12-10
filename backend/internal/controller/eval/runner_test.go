@@ -56,6 +56,13 @@ func TestDurableGovernanceCoverageAcceptsFreshReadOnlySamplesWithoutIdempotencyK
 	require.Equal(t, 0.5, durableGovernanceCoverage(&agentcore.DurableRun{
 		ToolCalls: []agentcore.WorkflowToolCall{base, wrongStage},
 	}))
+
+	freshnessSensitive := base
+	freshnessSensitive.Stage = "collect_signals"
+	freshnessSensitive.Tool = agentcore.ToolGPU
+	require.Equal(t, 1.0, durableGovernanceCoverage(&agentcore.DurableRun{
+		ToolCalls: []agentcore.WorkflowToolCall{freshnessSensitive},
+	}))
 }
 
 func TestGoldenEvaluationFastAnomalyConfusionMatrix(t *testing.T) {
