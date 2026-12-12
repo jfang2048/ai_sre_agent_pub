@@ -629,6 +629,11 @@ func mapLegacyWorkflowEvidence(state *workflowState) []evidencev1.Record {
 				{Kind: "legacy_evidence_id", ID: strings.TrimSpace(item.ID)},
 			},
 		}
+		if item.SourceReference != "" {
+			record.Category = "topology"
+			record.Provenance = workflowEvidenceProvenance(state, item.Source, ToolTopology, "trusted_structured")
+			record.RawReferences = []evidencev1.RawReference{{Kind: "topology_source_evidence", ID: item.SourceReference}}
+		}
 		if strings.TrimSpace(item.Snippet) != "" {
 			record.Attributes["snippet"] = truncateString(item.Snippet, 220)
 		}

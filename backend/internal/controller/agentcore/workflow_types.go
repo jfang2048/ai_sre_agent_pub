@@ -1018,18 +1018,19 @@ type JointRiskAssessment struct {
 
 // RCAEvidence is a traceable proof item attached to hypotheses.
 type RCAEvidence struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`
-	Source     string    `json:"source"`
-	Scope      string    `json:"scope,omitempty"`
-	Entity     string    `json:"entity,omitempty"`
-	Summary    string    `json:"summary"`
-	MetricName string    `json:"metric_name,omitempty"`
-	Value      float64   `json:"value,omitempty"`
-	Baseline   float64   `json:"baseline,omitempty"`
-	Delta      float64   `json:"delta,omitempty"`
-	Snippet    string    `json:"snippet,omitempty"`
-	Timestamp  time.Time `json:"timestamp,omitempty"`
+	ID              string    `json:"id"`
+	Kind            string    `json:"kind"`
+	Source          string    `json:"source"`
+	Scope           string    `json:"scope,omitempty"`
+	Entity          string    `json:"entity,omitempty"`
+	Summary         string    `json:"summary"`
+	MetricName      string    `json:"metric_name,omitempty"`
+	Value           float64   `json:"value,omitempty"`
+	Baseline        float64   `json:"baseline,omitempty"`
+	Delta           float64   `json:"delta,omitempty"`
+	Snippet         string    `json:"snippet,omitempty"`
+	Timestamp       time.Time `json:"timestamp,omitempty"`
+	SourceReference string    `json:"source_reference,omitempty"`
 }
 
 // RCAHypothesis is a ranked, explainable candidate root cause.
@@ -1289,6 +1290,8 @@ type RCAWorkflowReport struct {
 	AgentLoop                         AgentLoopSummary             `json:"agent_loop"`
 	SuspectedRootCauseEntity          string                       `json:"suspected_root_cause_entity,omitempty"`
 	CausalPath                        []string                     `json:"causal_path,omitempty"`
+	CausalPathRootEntity              string                       `json:"causal_path_root_entity,omitempty"`
+	CausalPathEvidenceIDs             []string                     `json:"causal_path_evidence_ids,omitempty"`
 	ImpactPath                        []string                     `json:"impact_path,omitempty"`
 	ImpactScope                       []string                     `json:"impact_scope,omitempty"`
 	Uncertainty                       []UncertaintyComponent       `json:"uncertainty,omitempty"`

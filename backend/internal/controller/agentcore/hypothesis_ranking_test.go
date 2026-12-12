@@ -82,3 +82,34 @@ func TestRankFinalHypothesesIgnoresWeakRetrievalOverlap(t *testing.T) {
 	require.InDelta(t, 0.7, state.hypotheses[0].Confidence, 0.000001)
 	require.InDelta(t, 0.6, state.hypotheses[1].Confidence, 0.000001)
 }
+
+func TestFinalAlternativesRequireLiveEvidenceInsteadOfRetrievalOrContradictions(t *testing.T) {
+	state := &workflowState{
+		hypotheses: []RCAHypothesis{
+			{ID: "leading", Title: "memory pressure"},
+			{ID: "docs-only", EvidenceIDs: []string{"book", "missing"}},
+			{ID: "change-only", EvidenceIDs: []string{"rollout"}},
+			{ID: "disconfirmed", EvidenceIDs: []string{"cpu"}, ContradictingEvidenceIDs: []string{"cpu"}},
+			{ID: "distinct", EvidenceIDs: []string{"process"}},
+		},
+		evidence: []RCAEvidence{
+			{ID: "book", Kind: "knowledge_retrieval"},
+			{ID: "rollout", Kind: "change_event"},
+			{ID: "cpu", Kind: "metric_delta"},
+			{ID: "process", Kind: "process_resource"},
+		},
+	}
+	retainSupportedAlternatives(state)
+	require.Len(t, state.hypotheses, 2)
+	require.Equal(t, "leading", state.hypotheses[0].ID)
+	require.Equal(t, "distinct", state.hypotheses[1].ID)
+}
+
+func TestAssignEvidenceDoesNotReadContentionAsIO(t *testing.T) {
+	hypotheses := []RCAHypothesis{{Title: "CPU scheduling contention"}, {Title: "storage I/O contention"}}
+	assignEvidenceToHypotheses(hypotheses, []RCAEvidence{
+		{ID: "disk", Kind: "metric_delta", MetricName: "node_disk_io_latency"},
+	})
+	require.Empty(t, hypotheses[0].EvidenceIDs)
+	require.Equal(t, []string{"disk"}, hypotheses[1].EvidenceIDs)
+}

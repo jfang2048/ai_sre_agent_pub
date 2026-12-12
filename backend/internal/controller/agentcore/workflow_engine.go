@@ -4175,7 +4175,7 @@ func (e *WorkflowEngine) recordSuccessfulRemediation(ctx context.Context, state 
 		Status:              "resolved",
 		Title:               fmt.Sprintf("Successful remediation on %s", state.collectorID),
 		Summary:             firstNonEmpty(effectSummary, step.ResultSummary),
-		RootCauseEntity:     firstNonEmpty(state.causal.SuspectedRootCauseEntity, topHypothesisTitle(state.hypotheses)),
+		RootCauseEntity:     topHypothesisTitle(state.hypotheses),
 		MostLikelyCause:     topHypothesisTitle(state.hypotheses),
 		ResolutionSummary:   firstNonEmpty(step.ResultSummary, actionName),
 		VerificationSummary: firstNonEmpty(effectSummary, step.VerificationNote),
@@ -4721,9 +4721,11 @@ func (e *WorkflowEngine) stepCollectEvidence(_ context.Context, state *workflowS
 		}
 	}
 
+	causal, pathEvidence := buildCausalAnalysis(state, evidence)
+	state.causal = causal
+	// Keep path evidence inspectable without assigning a graph edge to an unrelated hypothesis by text.
 	assignEvidenceToHypotheses(state.hypotheses, evidence)
-	state.evidence = evidence
-	state.causal = buildCausalAnalysis(state)
+	state.evidence = append(evidence, pathEvidence...)
 	rerankHypotheses(state)
 	return nil
 }
@@ -5624,6 +5626,7 @@ func (e *WorkflowEngine) applyGuardedHumanEscalation(ctx context.Context, state 
 func (e *WorkflowEngine) stepFinalizeRCA(ctx context.Context, state *workflowState) error {
 	mergeLLMIntoState(state)
 	rankFinalHypotheses(state)
+	retainSupportedAlternatives(state)
 	for i := range state.hypotheses {
 		state.hypotheses[i].Rank = i + 1
 	}
@@ -5706,6 +5709,8 @@ func (e *WorkflowEngine) stepFinalizeRCA(ctx context.Context, state *workflowSta
 		},
 		SuspectedRootCauseEntity: structured.SuspectedRootCauseEntity,
 		CausalPath:               append([]string(nil), structured.CausalPath...),
+		CausalPathRootEntity:     state.causal.SuspectedRootCauseEntity,
+		CausalPathEvidenceIDs:    append([]string(nil), state.causal.CauseEvidenceIDs...),
 		ImpactPath:               append([]string(nil), state.causal.ImpactPath...),
 		ImpactScope:              append([]string(nil), structured.ImpactScope...),
 		Uncertainty:              append([]UncertaintyComponent(nil), structured.Uncertainty...),
@@ -5812,7 +5817,7 @@ func buildStructuredRCAReport(state *workflowState) RCAStructuredReport {
 	confidence = applyTelemetryConfidenceLimit(confidence, state.telemetryQuality)
 	suspectedEntity := ""
 	if state.incident.Confidence >= 0.5 && confidence >= 0.5 {
-		suspectedEntity = firstNonEmpty(state.causal.SuspectedRootCauseEntity, mostLikely)
+		suspectedEntity = mostLikely
 	}
 	supporting := []string{}
 	for _, trend := range state.trendAssessments {
@@ -7084,7 +7089,11 @@ func assignEvidenceToHypotheses(hypotheses []RCAHypothesis, evidence []RCAEviden
 	for idx := range hypotheses {
 		ids := make([]string, 0, 6)
 		contradicting := make([]string, 0, 4)
-		title := strings.ToLower(hypotheses[idx].Title)
+		title := strings.ToLower(strings.TrimSpace(hypotheses[idx].Title))
+		if title == "" {
+			continue
+		}
+		storage := hasStorageEvidenceTerm(title)
 		for _, item := range evidence {
 			if strings.HasPrefix(hypotheses[idx].ID, "h-process-cpu-") && item.ID == "ev-process-cpu-"+strings.TrimPrefix(hypotheses[idx].ID, "h-process-cpu-") ||
 				strings.HasPrefix(hypotheses[idx].ID, "h-database-process-") && item.ID == "ev-process-database-"+strings.TrimPrefix(hypotheses[idx].ID, "h-database-process-") {
@@ -7107,7 +7116,7 @@ func assignEvidenceToHypotheses(hypotheses []RCAHypothesis, evidence []RCAEviden
 				domainMatch = true
 			} else if strings.Contains(title, "memory") && strings.Contains(metric, "memory") {
 				domainMatch = true
-			} else if strings.Contains(title, "io") && (strings.Contains(metric, "io") || strings.Contains(metric, "disk")) {
+			} else if storage && hasStorageEvidenceTerm(metric) {
 				domainMatch = true
 			} else if strings.Contains(title, "network") && (strings.Contains(metric, "net") || strings.Contains(metric, "retransmit")) {
 				domainMatch = true
@@ -7131,6 +7140,17 @@ func assignEvidenceToHypotheses(hypotheses []RCAHypothesis, evidence []RCAEviden
 			hypotheses[idx].ContradictingEvidenceIDs = dedupeStrings(contradicting)
 		}
 	}
+}
+
+func hasStorageEvidenceTerm(s string) bool {
+	s = strings.ReplaceAll(s, "i/o", "io")
+	for _, token := range strings.FieldsFunc(s, func(r rune) bool { return r < 'a' || r > 'z' }) {
+		switch token {
+		case "io", "iowait", "disk", "storage":
+			return true
+		}
+	}
+	return false
 }
 
 func dedupeRecommendations(in []WorkflowRecommendation) []WorkflowRecommendation {

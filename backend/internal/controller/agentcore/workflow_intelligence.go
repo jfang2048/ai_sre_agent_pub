@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -247,154 +249,113 @@ func baselineExplanation(dimension, metric string, deltaPercent float64, workloa
 	return truncateString(strings.Join(parts, " | "), 260)
 }
 
-func buildCausalAnalysis(state *workflowState) causalgraph.Analysis {
-	if state == nil {
-		return causalgraph.Analysis{}
+// buildCausalAnalysis does not turn co-occurrence, recent changes or
+// Kubernetes placement into a propagation chain. Providers must supply
+// explicit timed observations and a caller/provider relationship.
+func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgraph.Analysis, []RCAEvidence) {
+	if state == nil || state.now.IsZero() || state.window <= 0 {
+		return causalgraph.Analysis{}, nil
 	}
-	nodes := make([]causalgraph.Node, 0, 48)
-	edges := make([]causalgraph.Edge, 0, 96)
-	symptomNodes := make([]string, 0, 12)
-	impactScope := make([]string, 0, 12)
-
-	for _, link := range state.changeLinks {
-		nodeID := "change:" + firstNonEmpty(link.ChangeID, sanitizeID(link.Summary))
-		nodes = append(nodes, causalgraph.Node{
-			ID:    nodeID,
-			Kind:  "change",
-			Label: firstNonEmpty(link.Summary, link.ChangeID),
-			Role:  "cause",
-			Score: clamp01(link.CorrelationScore),
-			Metadata: map[string]string{
-				"category": link.Category,
-				"scope":    link.Scope,
-				"entity":   link.Entity,
-			},
-		})
-		target := firstNonEmpty(link.Entity, state.collectorID)
-		if target != "" {
-			targetID := "impact:" + sanitizeID(target)
-			nodes = append(nodes, causalgraph.Node{ID: targetID, Kind: "topology", Label: target, Score: 0.25})
-			edges = append(edges, causalgraph.Edge{Source: nodeID, Target: targetID, Kind: "changes", Weight: clamp01(link.CorrelationScore)})
+	snapshot := state.topoData.Snapshot
+	source := strings.TrimSpace(snapshot.Source)
+	if source == "" || len(state.incident.ImpactedScope) == 0 {
+		return causalgraph.Analysis{}, nil
+	}
+	start := state.now.Add(-state.window)
+	nodeCount, evidenceCount := map[string]int{}, map[string]int{}
+	used := make(map[string]bool, len(existing))
+	for _, record := range existing {
+		used[strings.TrimSpace(record.ID)] = true
+	}
+	for _, node := range snapshot.Nodes {
+		nodeCount[node.ID]++
+		if node.Anomaly != nil {
+			evidenceCount[strings.TrimSpace(node.Anomaly.EvidenceID)]++
 		}
 	}
-	for _, signal := range topTriggeredSignals(state.riskSignals, 8) {
-		nodeID := "signal:" + sanitizeID(signal.ID)
-		nodes = append(nodes, causalgraph.Node{
-			ID:    nodeID,
-			Kind:  "signal",
-			Label: fmt.Sprintf("%s on %s", signal.Name, signal.Entity),
-			Role:  "symptom",
-			Score: clamp01(signal.Score),
-		})
-		symptomNodes = append(symptomNodes, nodeID)
-		targetID := "impact:" + sanitizeID(firstNonEmpty(signal.Entity, state.collectorID))
-		nodes = append(nodes, causalgraph.Node{ID: targetID, Kind: "topology", Label: firstNonEmpty(signal.Entity, state.collectorID), Score: 0.20})
-		edges = append(edges, causalgraph.Edge{Source: targetID, Target: nodeID, Kind: "emits", Weight: clamp01(signal.Score)})
+	for _, edge := range snapshot.Edges {
+		evidenceCount[strings.TrimSpace(edge.EvidenceID)]++
 	}
-	for _, process := range topProcessResources(state.metricsData.Node, 6) {
-		if process == nil {
+
+	uniqueID := func(raw string) string {
+		if raw == "" || raw != strings.TrimSpace(raw) || evidenceCount[raw] != 1 {
+			return ""
+		}
+		id := fmt.Sprintf("ev-causal-%x", sha256.Sum256([]byte(source+"\x00"+raw)))
+		if used[id] {
+			return ""
+		}
+		return id
+	}
+	nodes := make(map[string]causalgraph.Node, len(snapshot.Nodes))
+	evidenceByID := make(map[string]RCAEvidence)
+	for _, node := range snapshot.Nodes {
+		a := node.Anomaly
+		if node.ID == "" || nodeCount[node.ID] != 1 || a == nil ||
+			strings.TrimSpace(a.Summary) == "" || a.Onset.IsZero() || a.Onset.Before(start) || a.Onset.After(state.now) {
 			continue
 		}
-		nodeID := "process:" + sanitizeID(processDisplayName(process))
-		nodes = append(nodes, causalgraph.Node{
-			ID:    nodeID,
-			Kind:  "process",
-			Label: processDisplayName(process),
-			Score: clamp01(processPressureScore(process) / 100.0),
+		id := uniqueID(a.EvidenceID)
+		if id == "" {
+			continue
+		}
+		nodes[node.ID] = causalgraph.Node{ID: node.ID, Kind: "topology", Label: a.Summary, Onset: a.Onset, EvidenceID: id}
+		evidenceByID[id] = RCAEvidence{
+			ID: id, Kind: "topology_anomaly", Source: source, SourceReference: a.EvidenceID, Scope: "service", Entity: node.ID, Summary: a.Summary, Timestamp: a.Onset,
+		}
+	}
+
+	var input causalgraph.Input
+	incoming := make(map[string]bool)
+	for _, relation := range snapshot.Edges {
+		consumer, consumerOK := nodes[relation.Source]
+		provider, providerOK := nodes[relation.Target]
+		kind := strings.ToLower(strings.TrimSpace(relation.Kind))
+		if (kind != "calls" && kind != "depends_on") || !consumerOK || !providerOK ||
+			!provider.Onset.Before(consumer.Onset) ||
+			relation.ObservedAt.IsZero() || relation.ObservedAt.Before(start) || relation.ObservedAt.After(state.now) ||
+			math.IsNaN(relation.Weight) || math.IsInf(relation.Weight, 0) || relation.Weight < 0 {
+			continue
+		}
+		id := uniqueID(relation.EvidenceID)
+		if id == "" {
+			continue
+		}
+		input.Edges = append(input.Edges, causalgraph.Edge{
+			Source: provider.ID, Target: consumer.ID, Kind: "dependency", Weight: relation.Weight, EvidenceID: id,
 		})
-		collectorNode := "impact:" + sanitizeID(firstNonEmpty(state.collectorID, processDisplayName(process)))
-		nodes = append(nodes, causalgraph.Node{ID: collectorNode, Kind: "topology", Label: firstNonEmpty(state.collectorID, processDisplayName(process)), Score: 0.18})
-		edges = append(edges, causalgraph.Edge{Source: collectorNode, Target: nodeID, Kind: "runs", Weight: 0.5})
+		incoming[consumer.ID] = true
+		evidenceByID[id] = RCAEvidence{
+			ID: id, Kind: "topology_dependency", Source: source, SourceReference: relation.EvidenceID, Scope: "service", Entity: consumer.ID,
+			Summary: fmt.Sprintf("%s %s %s", consumer.ID, kind, provider.ID), Timestamp: relation.ObservedAt,
+		}
 	}
-	for _, edge := range state.topoData.Snapshot.Edges {
-		sourceID := "impact:" + sanitizeID(firstNonEmpty(edge.Source, "unknown"))
-		targetID := "impact:" + sanitizeID(firstNonEmpty(edge.Target, "unknown"))
-		nodes = append(nodes,
-			causalgraph.Node{ID: sourceID, Kind: "topology", Label: edge.Source, Score: 0.15},
-			causalgraph.Node{ID: targetID, Kind: "topology", Label: edge.Target, Score: 0.15},
-		)
-		edges = append(edges, causalgraph.Edge{Source: sourceID, Target: targetID, Kind: edge.Kind, Weight: 0.35})
-	}
-	for _, edge := range state.lineage.Edges {
-		sourceID := "process:" + sanitizeID(edge.Source)
-		targetID := "process:" + sanitizeID(edge.Target)
-		nodes = append(nodes,
-			causalgraph.Node{ID: sourceID, Kind: "process", Label: edge.Source, Score: 0.15},
-			causalgraph.Node{ID: targetID, Kind: "process", Label: edge.Target, Score: 0.15},
-		)
-		edges = append(edges, causalgraph.Edge{Source: sourceID, Target: targetID, Kind: edge.Kind, Weight: 0.30})
-	}
-	for _, edge := range state.secGraph.Edges {
-		sourceID := "runtime:" + sanitizeID(edge.Source)
-		targetID := "runtime:" + sanitizeID(edge.Target)
-		nodes = append(nodes,
-			causalgraph.Node{ID: sourceID, Kind: "runtime", Label: edge.Source, Score: 0.18},
-			causalgraph.Node{ID: targetID, Kind: "runtime", Label: edge.Target, Score: 0.18},
-		)
-		edges = append(edges, causalgraph.Edge{Source: sourceID, Target: targetID, Kind: edge.Relation, Weight: 0.28})
-	}
-	for _, item := range state.incident.ImpactedScope {
-		impactScope = append(impactScope, "impact:"+sanitizeID(item))
-	}
-	if len(impactScope) == 0 && state.collectorID != "" {
-		impactScope = append(impactScope, "impact:"+sanitizeID(state.collectorID))
-	}
-
-	input := causalgraph.Input{
-		Nodes:        dedupeCausalNodes(nodes),
-		Edges:        dedupeCausalEdges(edges),
-		SymptomNodes: dedupeStrings(symptomNodes),
-		ImpactScope:  dedupeStrings(impactScope),
-	}
-	return causalgraph.Analyze(input)
-}
-
-func dedupeCausalNodes(nodes []causalgraph.Node) []causalgraph.Node {
-	if len(nodes) == 0 {
-		return nil
-	}
-	best := make(map[string]causalgraph.Node, len(nodes))
 	for _, node := range nodes {
-		if strings.TrimSpace(node.ID) == "" {
-			continue
+		if incoming[node.ID] {
+			node.Role = "symptom" // intermediate stages are not independent origins
 		}
-		if current, ok := best[node.ID]; ok && current.Score >= node.Score {
-			continue
+		input.Nodes = append(input.Nodes, node)
+	}
+	for _, affected := range state.incident.ImpactedScope {
+		scope, id, _ := strings.Cut(affected, "/")
+		if (scope == "service" || scope == "workload") && incoming[id] {
+			input.SymptomNodes = append(input.SymptomNodes, id) // require exact topology ID
 		}
-		best[node.ID] = node
 	}
-	out := make([]causalgraph.Node, 0, len(best))
-	for _, node := range best {
-		out = append(out, node)
+	if len(input.SymptomNodes) == 0 {
+		return causalgraph.Analysis{}, nil
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
-}
 
-func dedupeCausalEdges(edges []causalgraph.Edge) []causalgraph.Edge {
-	if len(edges) == 0 {
-		return nil
+	analysis := causalgraph.Analyze(input)
+	if len(analysis.CausePath) == 0 {
+		return causalgraph.Analysis{}, nil
 	}
-	out := make([]causalgraph.Edge, 0, len(edges))
-	seen := make(map[string]struct{}, len(edges))
-	for _, edge := range edges {
-		key := strings.ToLower(strings.TrimSpace(edge.Source + "|" + edge.Target + "|" + edge.Kind))
-		if key == "" {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, edge)
+	analysis.SuspectedRootCauseEntity = analysis.Candidates[0].NodeID
+	evidence := make([]RCAEvidence, 0, len(analysis.CauseEvidenceIDs))
+	for _, id := range analysis.CauseEvidenceIDs {
+		evidence = append(evidence, evidenceByID[id])
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Source == out[j].Source {
-			return out[i].Target < out[j].Target
-		}
-		return out[i].Source < out[j].Source
-	})
-	return out
+	return analysis, evidence
 }
 
 func buildEvidenceProvenance(state *workflowState) []EvidenceProvenance {

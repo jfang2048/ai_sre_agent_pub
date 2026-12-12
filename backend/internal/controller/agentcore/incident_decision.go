@@ -857,9 +857,6 @@ func rerankHypotheses(state *workflowState) {
 				state.hypotheses[i].Confidence = clamp01(state.hypotheses[i].Confidence + 0.04*link.CorrelationScore)
 			}
 		}
-		if state.causal.SuspectedRootCauseEntity != "" && strings.Contains(strings.ToLower(state.causal.SuspectedRootCauseEntity), title) {
-			state.hypotheses[i].Confidence = clamp01(state.hypotheses[i].Confidence + 0.08)
-		}
 		switch {
 		case !directProcessAttribution && storageWeight > 0 && (strings.Contains(title, "storage") || strings.Contains(title, " io ") || strings.HasSuffix(title, " io") || strings.Contains(title, "disk")):
 			boost := 0.04

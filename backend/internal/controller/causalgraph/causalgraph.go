@@ -1,26 +1,32 @@
 package causalgraph
 
 import (
+	"math"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Node is a typed causal-graph vertex.
 type Node struct {
-	ID       string            `json:"id"`
-	Kind     string            `json:"kind"`
-	Label    string            `json:"label"`
-	Role     string            `json:"role,omitempty"`
-	Score    float64           `json:"score,omitempty"`
-	Metadata map[string]string `json:"metadata,omitempty"`
+	ID         string            `json:"id"`
+	Kind       string            `json:"kind"`
+	Label      string            `json:"label"`
+	Role       string            `json:"role,omitempty"`
+	Score      float64           `json:"score,omitempty"`
+	Metadata   map[string]string `json:"metadata,omitempty"`
+	Onset      time.Time         `json:"onset,omitzero"`
+	EvidenceID string            `json:"evidence_id,omitempty"`
 }
 
 // Edge is a typed causal relationship or dependency edge.
 type Edge struct {
-	Source string  `json:"source"`
-	Target string  `json:"target"`
-	Kind   string  `json:"kind"`
-	Weight float64 `json:"weight,omitempty"`
+	Source     string  `json:"source"`
+	Target     string  `json:"target"`
+	Kind       string  `json:"kind"`
+	Weight     float64 `json:"weight,omitempty"`
+	EvidenceID string  `json:"evidence_id,omitempty"`
 }
 
 // Input is the unified graph built from topology, lineage, security, runtime, and change evidence.
@@ -33,14 +39,16 @@ type Input struct {
 
 // Candidate is one scored probable-cause candidate.
 type Candidate struct {
-	NodeID       string   `json:"node_id"`
-	Label        string   `json:"label"`
-	Kind         string   `json:"kind"`
-	Score        float64  `json:"score"`
-	Reasons      []string `json:"reasons,omitempty"`
-	CausePath    []string `json:"cause_path,omitempty"`
-	ImpactPath   []string `json:"impact_path,omitempty"`
-	SymptomScore float64  `json:"symptom_score,omitempty"`
+	NodeID           string   `json:"node_id"`
+	Label            string   `json:"label"`
+	Kind             string   `json:"kind"`
+	Score            float64  `json:"score"`
+	Reasons          []string `json:"reasons,omitempty"`
+	CausePath        []string `json:"cause_path,omitempty"`
+	CauseEvidenceIDs []string `json:"cause_evidence_ids,omitempty"`
+	pathStrength     float64
+	ImpactPath       []string `json:"impact_path,omitempty"`
+	SymptomScore     float64  `json:"symptom_score,omitempty"`
 }
 
 // Analysis is the explainable output of causal ranking.
@@ -48,6 +56,7 @@ type Analysis struct {
 	Candidates               []Candidate `json:"candidates"`
 	SuspectedRootCauseEntity string      `json:"suspected_root_cause_entity,omitempty"`
 	CausePath                []string    `json:"cause_path,omitempty"`
+	CauseEvidenceIDs         []string    `json:"cause_evidence_ids,omitempty"`
 	ImpactPath               []string    `json:"impact_path,omitempty"`
 }
 
@@ -64,10 +73,6 @@ func Analyze(in Input) Analysis {
 	for _, node := range in.Nodes {
 		nodeByID[node.ID] = node
 	}
-	for _, edge := range in.Edges {
-		outbound[edge.Source] = append(outbound[edge.Source], edge)
-		inbound[edge.Target] = append(inbound[edge.Target], edge)
-	}
 	for _, nodeID := range in.SymptomNodes {
 		symptoms[nodeID] = struct{}{}
 	}
@@ -75,12 +80,41 @@ func Analyze(in Input) Analysis {
 		impactTargets[item] = struct{}{}
 	}
 
+	// Index only known relationships. Observation edges may locate a terminal
+	// symptom, but never count towards a candidate's causal ranking.
+	edges := make([]Edge, 0, len(in.Edges))
+	for _, edge := range in.Edges {
+		source, sourceOK := nodeByID[edge.Source]
+		target, targetOK := nodeByID[edge.Target]
+		if !sourceOK || !targetOK || edge.Source == edge.Target {
+			continue
+		}
+		edge.Kind = strings.ToLower(strings.TrimSpace(edge.Kind))
+		_, symptom := symptoms[edge.Target]
+		switch {
+		case edge.Kind == "emits" && symptom:
+			edges = append(edges, edge)
+		case canPropagate(edge.Kind, source.Onset, target.Onset):
+			edges = append(edges, edge)
+			outbound[edge.Source] = append(outbound[edge.Source], edge)
+			inbound[edge.Target] = append(inbound[edge.Target], edge)
+		}
+	}
+	causePaths := strongestPaths(symptoms, edges, nodeByID)
+	impactPaths := causePaths
+	if len(impactTargets) > 0 {
+		impactPaths = strongestPaths(impactTargets, edges, nodeByID)
+	} else {
+		impactPaths = nil
+	}
+
 	candidates := make([]Candidate, 0, len(in.Nodes))
 	for _, node := range in.Nodes {
 		if _, observed := symptoms[node.ID]; observed {
 			continue // an observed symptom is an endpoint, not its own cause
 		}
-		if isObservationAnchor(node, outbound[node.ID]) {
+		if strings.EqualFold(node.Role, "symptom") ||
+			(strings.EqualFold(node.Kind, "topology") && !strings.EqualFold(node.Role, "cause") && len(outbound[node.ID]) == 0) {
 			continue
 		}
 		score, reasons, symptomScore := rankNode(node, outbound[node.ID], inbound[node.ID], symptoms)
@@ -95,19 +129,35 @@ func Analyze(in Input) Analysis {
 			Reasons:      reasons,
 			SymptomScore: symptomScore,
 		}
-		if len(symptoms) > 0 {
-			candidate.CausePath = renderPath(shortestPath(node.ID, symptoms, outbound), nodeByID)
+		path := causePaths[node.ID]
+		candidate.CausePath = renderPath(path.nodes, nodeByID)
+		for _, id := range path.evidence {
+			if id != "" && !slices.Contains(candidate.CauseEvidenceIDs, id) {
+				candidate.CauseEvidenceIDs = append(candidate.CauseEvidenceIDs, id)
+			}
 		}
-		if len(impactTargets) > 0 {
-			candidate.ImpactPath = renderPath(shortestPath(node.ID, impactTargets, outbound), nodeByID)
-		}
+		candidate.pathStrength = path.strength
+		candidate.ImpactPath = renderPath(impactPaths[node.ID].nodes, nodeByID)
+
 		candidates = append(candidates, candidate)
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].Score == candidates[j].Score {
-			return candidates[i].Label < candidates[j].Label
+		a, b := candidates[i], candidates[j]
+		// Prefer a candidate connected to an actual observed outcome over an
+		// isolated high-scoring node, but don't treat path strength as probability.
+		if (a.pathStrength > 0) != (b.pathStrength > 0) {
+			return a.pathStrength > 0
 		}
-		return candidates[i].Score > candidates[j].Score
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		if a.pathStrength != b.pathStrength {
+			return a.pathStrength > b.pathStrength
+		}
+		if a.Label != b.Label {
+			return a.Label < b.Label
+		}
+		return a.NodeID < b.NodeID
 	})
 	if len(candidates) > 8 {
 		candidates = candidates[:8]
@@ -116,26 +166,24 @@ func Analyze(in Input) Analysis {
 	if len(candidates) > 0 {
 		analysis.SuspectedRootCauseEntity = candidates[0].Label
 		analysis.CausePath = append([]string(nil), candidates[0].CausePath...)
+		analysis.CauseEvidenceIDs = append([]string(nil), candidates[0].CauseEvidenceIDs...)
 		analysis.ImpactPath = append([]string(nil), candidates[0].ImpactPath...)
 	}
 	return analysis
 }
 
-// isObservationAnchor excludes an unqualified collector/service container from
-// root-cause ranking when its only relationships are "runs" and "emits".
-// Those edges locate observations; they do not say the container caused them.
-// A causal outgoing edge leaves the node eligible for causal ranking. The
-// anchor may still appear as an intermediate vertex in another cause's path.
-func isObservationAnchor(node Node, outbound []Edge) bool {
-	if !strings.EqualFold(node.Kind, "topology") || strings.EqualFold(node.Role, "cause") || len(outbound) == 0 {
+// A dependency edge already points from the provider towards its consumer.
+// A dependency admits a propagation hypothesis only when source onsets
+// establish a strict order. Containment and connection alone are not causes.
+func canPropagate(kind string, before, after time.Time) bool {
+	switch kind {
+	case "dependency":
+		return !before.IsZero() && !after.IsZero() && before.Before(after)
+	case "changes", "causes", "impacts", "propagates_to":
+		return before.IsZero() || after.IsZero() || !after.Before(before)
+	default:
 		return false
 	}
-	for _, edge := range outbound {
-		if edge.Kind != "emits" && edge.Kind != "runs" {
-			return false
-		}
-	}
-	return true
 }
 
 func rankNode(node Node, outbound, inbound []Edge, symptoms map[string]struct{}) (float64, []string, float64) {
@@ -144,7 +192,7 @@ func rankNode(node Node, outbound, inbound []Edge, symptoms map[string]struct{})
 	switch strings.ToLower(strings.TrimSpace(node.Kind)) {
 	case "change":
 		score += 0.35
-		reasons = append(reasons, "change event is temporally adjacent and more likely causal than symptomatic")
+		reasons = append(reasons, "change event is a possible trigger")
 	case "security", "runtime":
 		score += 0.22
 		reasons = append(reasons, "runtime/security evidence can represent a direct trigger")
@@ -184,32 +232,71 @@ func rankNode(node Node, outbound, inbound []Edge, symptoms map[string]struct{})
 	return clamp01(score), dedupeStrings(reasons), clamp01(symptomScore)
 }
 
-func shortestPath(start string, targets map[string]struct{}, outbound map[string][]Edge) []string {
-	if _, ok := targets[start]; ok {
-		return []string{start}
+const maxPropagationHops = 8
+
+type scoredPath struct {
+	nodes    []string
+	evidence []string
+	strength float64
+}
+
+// strongestPaths performs bounded, reverse relaxation from the observed
+// outcomes. Paths prefer the product of relation weights, not the fewest hops.
+// Keeping only the strongest suffix per node at each depth bounds work by the
+// number of edges times the hop limit, rather than enumerating all simple paths.
+func strongestPaths(targets map[string]struct{}, edges []Edge, nodes map[string]Node) map[string]scoredPath {
+	if len(targets) == 0 {
+		return nil
 	}
-	type hop struct {
-		Node string
-		Path []string
-	}
-	queue := []hop{{Node: start, Path: []string{start}}}
-	visited := map[string]struct{}{start: {}}
-	for len(queue) > 0 {
-		current := queue[0]
-		queue = queue[1:]
-		for _, edge := range outbound[current.Node] {
-			if _, ok := visited[edge.Target]; ok {
-				continue
-			}
-			nextPath := append(append([]string(nil), current.Path...), edge.Target)
-			if _, ok := targets[edge.Target]; ok {
-				return nextPath
-			}
-			visited[edge.Target] = struct{}{}
-			queue = append(queue, hop{Node: edge.Target, Path: nextPath})
+	suffixes := make(map[string]scoredPath, len(targets))
+	for target := range targets {
+		if node, ok := nodes[target]; ok {
+			suffixes[target] = scoredPath{[]string{target}, []string{node.EvidenceID}, 1}
 		}
 	}
-	return nil
+	best := make(map[string]scoredPath)
+	for depth := 0; depth < maxPropagationHops && len(suffixes) > 0; depth++ {
+		next := make(map[string]scoredPath, len(suffixes))
+		for _, edge := range edges {
+			suffix, ok := suffixes[edge.Target]
+			_, fromTarget := targets[edge.Source]
+			if !ok || fromTarget || slices.Contains(suffix.nodes, edge.Source) ||
+				(edge.Kind == "emits" && len(suffix.nodes) != 1) {
+				continue
+			}
+			weight := edge.Weight
+			if math.IsNaN(weight) || math.IsInf(weight, 0) || weight < 0 {
+				continue
+			}
+			if weight == 0 {
+				weight = 0.5
+			}
+			path := scoredPath{
+				nodes:    append([]string{edge.Source}, suffix.nodes...),
+				evidence: append([]string{nodes[edge.Source].EvidenceID, edge.EvidenceID}, suffix.evidence...),
+				strength: suffix.strength * clamp01(weight) * 0.95,
+			}
+			if strongerPath(path, next[edge.Source]) {
+				next[edge.Source] = path
+			}
+			// A terminal observation can complete a chain, never start one.
+			if edge.Kind != "emits" && strongerPath(path, best[edge.Source]) {
+				best[edge.Source] = path
+			}
+		}
+		suffixes = next
+	}
+	return best
+}
+
+func strongerPath(a, b scoredPath) bool {
+	if a.strength != b.strength {
+		return a.strength > b.strength
+	}
+	if cmp := slices.Compare(a.nodes, b.nodes); cmp != 0 {
+		return cmp < 0
+	}
+	return slices.Compare(a.evidence, b.evidence) < 0
 }
 
 func renderPath(path []string, nodeByID map[string]Node) []string {

@@ -26,20 +26,34 @@ const workflowToolVersion = "v0.95.0"
 
 // TopologyNode is a compact workflow topology node.
 type TopologyNode struct {
-	ID        string  `json:"id"`
-	Name      string  `json:"name"`
-	Type      string  `json:"type"`
-	Cluster   string  `json:"cluster,omitempty"`
-	Namespace string  `json:"namespace,omitempty"`
-	Status    string  `json:"status,omitempty"`
-	Score     float64 `json:"score,omitempty"`
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	Type      string           `json:"type"`
+	Cluster   string           `json:"cluster,omitempty"`
+	Namespace string           `json:"namespace,omitempty"`
+	Status    string           `json:"status,omitempty"`
+	Score     float64          `json:"score,omitempty"`
+	Anomaly   *TopologyAnomaly `json:"anomaly,omitempty"`
 }
 
-// TopologyEdge is a compact workflow topology edge.
+// TopologyAnomaly identifies a source-observed onset for exactly this node.
+// Providers must not substitute a snapshot timestamp or a last-seen timestamp.
+type TopologyAnomaly struct {
+	Onset      time.Time `json:"onset"`
+	Summary    string    `json:"summary"`
+	EvidenceID string    `json:"evidence_id"`
+}
+
+// TopologyEdge is a compact workflow topology edge. "calls" and "depends_on"
+// point from caller/consumer to provider. EvidenceID identifies a dependency
+// actually observed in the incident window, not a configured resource relation.
 type TopologyEdge struct {
-	Source string `json:"source"`
-	Target string `json:"target"`
-	Kind   string `json:"kind"`
+	Source     string    `json:"source"`
+	Target     string    `json:"target"`
+	Kind       string    `json:"kind"`
+	EvidenceID string    `json:"evidence_id,omitempty"`
+	Weight     float64   `json:"weight,omitempty"`
+	ObservedAt time.Time `json:"observed_at,omitzero"`
 }
 
 // TopologySnapshot is the provider-neutral topology payload.

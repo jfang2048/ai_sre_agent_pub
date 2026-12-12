@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -270,4 +271,33 @@ func strongKeywordCoverage(keywords []string, corpus string) float64 {
 		return 0
 	}
 	return float64(matches) / float64(len(keywords))
+}
+
+// retainSupportedAlternatives filters the published list, not the hypotheses
+// used during investigation. Keep the leading hypothesis (with its existing
+// confidence), but do not publish other guesses supported only by retrieved
+// text, co-occurrence, or a nearby change.
+func retainSupportedAlternatives(state *workflowState) {
+	if len(state.hypotheses) < 2 {
+		return
+	}
+	observed := make(map[string]bool, len(state.evidence))
+	for _, item := range state.evidence {
+		switch item.Kind {
+		case "metric_delta", "process_resource", "runtime_security_event", "gpu_metric":
+			if item.ID != "" {
+				observed[item.ID] = true
+			}
+		}
+	}
+	kept := state.hypotheses[:1]
+	for _, hypothesis := range state.hypotheses[1:] {
+		for _, id := range hypothesis.EvidenceIDs {
+			if observed[id] && !slices.Contains(hypothesis.ContradictingEvidenceIDs, id) {
+				kept = append(kept, hypothesis)
+				break
+			}
+		}
+	}
+	state.hypotheses = kept
 }
