@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### RCA evidence
+
+- Keep uncorroborated alternatives out of the final ranked RCA list without changing the leading hypothesis.
+- Require scoped anomaly onsets and observed caller dependencies for cross-service propagation hypotheses. Link the selected path to its source evidence without overriding the workflow's leading diagnosis. [Validation and limitations](docs/rca-evidence-validation.zh-CN.md)
+
 ### DevSecOps audit
 
 - Added SARIF 2.1.0 and Kubernetes Audit v1 imports, persisted evidence, event correlation, and denial-rate anomaly detection in the Security Dashboard.
