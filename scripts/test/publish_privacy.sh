@@ -44,4 +44,26 @@ if publish_sensitive_content_audit "${TARGET_DIR}" >/dev/null 2>&1; then
 fi
 rm -f "${TARGET_DIR}/credential.txt"
 
+# Check the actual history gate in isolated repositories. The GitHub service
+# identity is public by design; a developer's personal address is not.
+identity_fixture() {
+  local name="$1" author="$2" committer="$3"
+  local fixture="${TMP_DIR}/identity-${name}"
+  mkdir -p "${fixture}"
+  git -C "${fixture}" init -q
+  GIT_AUTHOR_NAME="Fixture Author" GIT_AUTHOR_EMAIL="${author}" \
+  GIT_COMMITTER_NAME="Fixture Committer" GIT_COMMITTER_EMAIL="${committer}" \
+    git -C "${fixture}" -c commit.gpgsign=false commit -q --allow-empty -m "identity fixture"
+  PUBLISH_ROOT_DIR="${fixture}" SRE_PUBLISH_ALLOW_PUBLIC_EMAILS=0 publish_history_audit
+}
+
+identity_fixture "public" "123+fixture@users.noreply.github.com" "noreply@github.com" ||
+  fail "GitHub service no-reply committer was rejected"
+if identity_fixture "private-author" "author@example.invalid" "noreply@github.com" >/dev/null 2>&1; then
+  fail "personal author was accepted with a GitHub service no-reply committer"
+fi
+if identity_fixture "private-committer" "123+fixture@users.noreply.github.com" "staff@github.com" >/dev/null 2>&1; then
+  fail "non-no-reply GitHub-domain committer was accepted"
+fi
+
 echo "[publish-privacy] ok"
