@@ -71,6 +71,9 @@ func buildNormalizedWorkflowEvidence(state *workflowState) []evidencev1.Record {
 	for _, record := range buildRemediationEvidence(state) {
 		add(record)
 	}
+	for _, record := range runtimeTraceEvidence(state) {
+		add(record)
+	}
 	for _, record := range mapLegacyWorkflowEvidence(state) {
 		add(record)
 	}

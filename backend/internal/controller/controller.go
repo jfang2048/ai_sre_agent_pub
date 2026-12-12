@@ -36,6 +36,7 @@ import (
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/rag"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/securityaudit"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/timeseries"
+	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/tracequery"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/pkg/collections/ring"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/pkg/metrics/prom"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/pkg/release"
@@ -74,6 +75,7 @@ type Config struct {
 	Kubernetes    k8sview.Config       `yaml:"kubernetes"`
 	Inventory     inventory.Config     `yaml:"inventory"`
 	Agent         ctragent.Config      `yaml:"agent"`
+	RuntimeTraces tracequery.Config    `yaml:"runtime_trace_query"`
 	GPU           gpuobs.Config        `yaml:"gpu"`
 	Inference     inferenceobs.Config  `yaml:"inference"`
 	Incidents     incidents.Config     `yaml:"incidents"`
@@ -460,6 +462,12 @@ func New(cfg Config, logger *zap.Logger) (*Controller, error) {
 			topologyProvider,
 			c.logger,
 		)
+		traces, traceErr := tracequery.NewJaeger(cfg.RuntimeTraces)
+		if traceErr != nil {
+			c.logger.Warn("runtime trace query disabled", zap.Error(traceErr))
+		} else if traces != nil {
+			c.agentWorkflow.SetRuntimeTraceProvider(traces)
+		}
 		if c.ragService != nil {
 			c.agentWorkflow.SetKnowledgeBase(c.ragService)
 		}

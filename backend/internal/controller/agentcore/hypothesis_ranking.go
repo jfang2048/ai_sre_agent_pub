@@ -290,14 +290,68 @@ func retainSupportedAlternatives(state *workflowState) {
 			}
 		}
 	}
+	observationIDs := func(h RCAHypothesis) []string {
+		var ids []string
+		for _, id := range h.EvidenceIDs {
+			if observed[id] && !slices.Contains(h.ContradictingEvidenceIDs, id) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
 	kept := state.hypotheses[:1]
 	for _, hypothesis := range state.hypotheses[1:] {
-		for _, id := range hypothesis.EvidenceIDs {
-			if observed[id] && !slices.Contains(hypothesis.ContradictingEvidenceIDs, id) {
-				kept = append(kept, hypothesis)
-				break
+		support := observationIDs(hypothesis)
+		if len(support) == 0 {
+			continue
+		}
+		class := equivalentMechanism(hypothesis.Title)
+		duplicate := false
+		if class != "" {
+			for _, winner := range kept {
+				if equivalentMechanism(winner.Title) != class ||
+					!sameEvidence(winner.ContradictingEvidenceIDs, hypothesis.ContradictingEvidenceIDs) {
+					continue
+				}
+				// Neither approximate text overlap nor a shared domain is
+				// enough. Do not lose any distinct observed support.
+				winnerSupport := observationIDs(winner)
+				duplicate = allEvidenceCovered(support, winnerSupport)
+				if duplicate {
+					break
+				}
 			}
+		}
+		if !duplicate {
+			kept = append(kept, hypothesis)
 		}
 	}
 	state.hypotheses = kept
+}
+
+// Compare only established mechanisms with no extra entity/target qualifiers.
+// Independently attributed processes, service scopes, and different fault
+// modes must not collapse merely because their vocabulary overlaps.
+func equivalentMechanism(title string) string {
+	switch strings.ToLower(strings.Join(strings.Fields(title), " ")) {
+	case "cpu scheduling contention", "cpu or scheduler contention":
+		return "cpu-scheduling"
+	case "security exposure or permission drift", "security or permission misconfiguration":
+		return "security-permission"
+	default:
+		return ""
+	}
+}
+
+func sameEvidence(a, b []string) bool {
+	return allEvidenceCovered(a, b) && allEvidenceCovered(b, a)
+}
+
+func allEvidenceCovered(required, available []string) bool {
+	for _, id := range required {
+		if !slices.Contains(available, id) {
+			return false
+		}
+	}
+	return true
 }

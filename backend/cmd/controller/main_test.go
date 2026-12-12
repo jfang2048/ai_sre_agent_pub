@@ -175,3 +175,41 @@ func TestBuildConfigParsesActionRateLimitEnvOverrides(t *testing.T) {
 		t.Fatalf("cfg.API.ActionRateLimitBurst = %d", cfg.API.ActionRateLimitBurst)
 	}
 }
+
+func TestBuildConfigReadsRuntimeTraceQuery(t *testing.T) {
+	resetConfigGlobals()
+	t.Cleanup(resetConfigGlobals)
+	configPath = filepath.Join(t.TempDir(), "controller.yaml")
+	raw := `runtime_trace_query:
+  endpoint: "https://jaeger.example"
+  timeout: "2s"
+  clock_skew: "50ms"
+  collectors:
+    - collector_id: Gateway-Node
+      identity:
+        cluster: prod
+        namespace: shop
+        service: gateway
+    - collector_id: gateway-node
+      identity:
+        cluster: prod
+        namespace: other
+        service: gateway
+`
+	if err := os.WriteFile(configPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := buildConfig(zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.RuntimeTraces
+	if got.Endpoint != "https://jaeger.example" || got.Timeout.String() != "2s" || got.ClockSkew.String() != "50ms" {
+		t.Fatalf("unexpected runtime trace configuration: %+v", got)
+	}
+	if len(got.Collectors) != 2 || got.Collectors[0].CollectorID != "Gateway-Node" ||
+		got.Collectors[0].Service.ID() != "prod/shop/gateway" || got.Collectors[1].CollectorID != "gateway-node" ||
+		got.Collectors[1].Service.ID() != "prod/other/gateway" {
+		t.Fatalf("unexpected or case-normalized runtime trace anchors: %+v", got.Collectors)
+	}
+}

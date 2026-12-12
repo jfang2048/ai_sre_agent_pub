@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/tracequery"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1261,6 +1262,13 @@ type WorkflowInsightsStatus struct {
 	Mode             string `json:"mode"`
 }
 
+// CausalPathHypothesis retains an independently supported alternative origin.
+type CausalPathHypothesis struct {
+	RootEntity  string   `json:"root_entity"`
+	Path        []string `json:"path"`
+	EvidenceIDs []string `json:"evidence_ids"`
+}
+
 // RCAWorkflowReport is the structured RCA workflow output.
 type RCAWorkflowReport struct {
 	WorkflowID                        string                       `json:"workflow_id"`
@@ -1291,6 +1299,8 @@ type RCAWorkflowReport struct {
 	SuspectedRootCauseEntity          string                       `json:"suspected_root_cause_entity,omitempty"`
 	CausalPath                        []string                     `json:"causal_path,omitempty"`
 	CausalPathRootEntity              string                       `json:"causal_path_root_entity,omitempty"`
+	RuntimeTraceEvidence              *tracequery.Report           `json:"runtime_trace_evidence,omitempty"`
+	CausalPathAlternatives            []CausalPathHypothesis       `json:"causal_path_alternatives,omitempty"`
 	CausalPathEvidenceIDs             []string                     `json:"causal_path_evidence_ids,omitempty"`
 	ImpactPath                        []string                     `json:"impact_path,omitempty"`
 	ImpactScope                       []string                     `json:"impact_scope,omitempty"`

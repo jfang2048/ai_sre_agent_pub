@@ -262,6 +262,15 @@ kubernetes:
 # ============================================================================
 # Agent Orchestration (Control Plane)
 # ============================================================================
+# Optional read-only Jaeger v2 query API. Leave endpoint empty to disable.
+# Bind eligible collector IDs to exact OTel resource identities; this mapping
+# cannot be supplied by telemetry, prompts, or workflow request arguments.
+runtime_trace_query:
+  endpoint: ""
+  timeout: "2s"
+  clock_skew: "0s"
+  collectors: []
+
 agent:
   enabled: true
   interval: "30s"

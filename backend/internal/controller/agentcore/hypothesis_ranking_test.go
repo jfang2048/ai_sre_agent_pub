@@ -113,3 +113,27 @@ func TestAssignEvidenceDoesNotReadContentionAsIO(t *testing.T) {
 	require.Empty(t, hypotheses[0].EvidenceIDs)
 	require.Equal(t, []string{"disk"}, hypotheses[1].EvidenceIDs)
 }
+
+func TestDeduplicateCandidateMechanismOnlyWithCoveredObservations(t *testing.T) {
+	state := &workflowState{
+		hypotheses: []RCAHypothesis{
+			{ID: "lead", Title: "CPU scheduling contention", EvidenceIDs: []string{"cpu-host"}},
+			{ID: "dup", Title: "cpu or scheduler contention", EvidenceIDs: []string{"cpu-host", "runbook"}},
+			{ID: "oth", Title: "cpu or scheduler contention", EvidenceIDs: []string{"cpu-other-host"}},
+			{ID: "contradicted", Title: "cpu or scheduler contention", EvidenceIDs: []string{"cpu-host"}, ContradictingEvidenceIDs: []string{"counter"}},
+			{ID: "proc1", Title: "CPU scheduling contention in checkout", EvidenceIDs: []string{"proc-1"}},
+			{ID: "proc2", Title: "CPU scheduling contention in payment", EvidenceIDs: []string{"proc-2"}},
+		},
+		evidence: []RCAEvidence{
+			{ID: "cpu-host", Kind: "metric_delta"}, {ID: "runbook", Kind: "knowledge_retrieval"},
+			{ID: "cpu-other-host", Kind: "metric_delta"}, {ID: "proc-1", Kind: "process_resource"}, {ID: "proc-2", Kind: "process_resource"},
+		},
+	}
+	retainSupportedAlternatives(state)
+	var ids []string
+	for _, h := range state.hypotheses {
+		ids = append(ids, h.ID)
+	}
+	require.Equal(t, []string{"lead", "oth", "contradicted", "proc1", "proc2"}, ids)
+	require.Equal(t, []string{"cpu-host"}, state.hypotheses[0].EvidenceIDs)
+}

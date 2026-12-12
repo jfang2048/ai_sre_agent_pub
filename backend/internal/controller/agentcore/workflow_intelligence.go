@@ -4,8 +4,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/causalgraph"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/ingest"
@@ -257,8 +259,15 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 		return causalgraph.Analysis{}, nil
 	}
 	snapshot := state.topoData.Snapshot
+	impact := state.incident.ImpactedScope
+	var skew time.Duration
+	if state.runtimeTrace != nil {
+		snapshot = runtimeTraceSnapshot(state.runtimeTrace)
+		skew = state.runtimeTrace.ClockSkew
+		impact = []string{"service/" + state.runtimeTraceAnchor.ID()}
+	}
 	source := strings.TrimSpace(snapshot.Source)
-	if source == "" || len(state.incident.ImpactedScope) == 0 {
+	if source == "" || len(impact) == 0 {
 		return causalgraph.Analysis{}, nil
 	}
 	start := state.now.Add(-state.window)
@@ -281,7 +290,7 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 		if raw == "" || raw != strings.TrimSpace(raw) || evidenceCount[raw] != 1 {
 			return ""
 		}
-		id := fmt.Sprintf("ev-causal-%x", sha256.Sum256([]byte(source+"\x00"+raw)))
+		id := causalEvidenceID(source, raw)
 		if used[id] {
 			return ""
 		}
@@ -305,14 +314,14 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 		}
 	}
 
-	var input causalgraph.Input
+	input := causalgraph.Input{ClockSkew: skew}
 	incoming := make(map[string]bool)
 	for _, relation := range snapshot.Edges {
 		consumer, consumerOK := nodes[relation.Source]
 		provider, providerOK := nodes[relation.Target]
 		kind := strings.ToLower(strings.TrimSpace(relation.Kind))
 		if (kind != "calls" && kind != "depends_on") || !consumerOK || !providerOK ||
-			!provider.Onset.Before(consumer.Onset) ||
+			!causalgraph.DependencyOrdered(provider.Onset, consumer.Onset, skew) ||
 			relation.ObservedAt.IsZero() || relation.ObservedAt.Before(start) || relation.ObservedAt.After(state.now) ||
 			math.IsNaN(relation.Weight) || math.IsInf(relation.Weight, 0) || relation.Weight < 0 {
 			continue
@@ -330,13 +339,19 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 			Summary: fmt.Sprintf("%s %s %s", consumer.ID, kind, provider.ID), Timestamp: relation.ObservedAt,
 		}
 	}
+	originIDs := make(map[string]bool)
+	if state.runtimeTrace != nil {
+		for service, anomaly := range state.runtimeTrace.Anomalies {
+			originIDs[service.ID()] = anomaly.Origin
+		}
+	}
 	for _, node := range nodes {
-		if incoming[node.ID] {
+		if (state.runtimeTrace != nil && !originIDs[node.ID]) || (state.runtimeTrace == nil && incoming[node.ID]) {
 			node.Role = "symptom" // intermediate stages are not independent origins
 		}
 		input.Nodes = append(input.Nodes, node)
 	}
-	for _, affected := range state.incident.ImpactedScope {
+	for _, affected := range impact {
 		scope, id, _ := strings.Cut(affected, "/")
 		if (scope == "service" || scope == "workload") && incoming[id] {
 			input.SymptomNodes = append(input.SymptomNodes, id) // require exact topology ID
@@ -351,11 +366,21 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 		return causalgraph.Analysis{}, nil
 	}
 	analysis.SuspectedRootCauseEntity = analysis.Candidates[0].NodeID
-	evidence := make([]RCAEvidence, 0, len(analysis.CauseEvidenceIDs))
-	for _, id := range analysis.CauseEvidenceIDs {
+	ids := slices.Clone(analysis.CauseEvidenceIDs)
+	if state.runtimeTrace != nil {
+		for _, candidate := range analysis.Candidates[1:] {
+			ids = append(ids, candidate.CauseEvidenceIDs...)
+		}
+	}
+	evidence := make([]RCAEvidence, 0, len(ids))
+	for _, id := range dedupeStrings(ids) {
 		evidence = append(evidence, evidenceByID[id])
 	}
 	return analysis, evidence
+}
+
+func causalEvidenceID(source, raw string) string {
+	return fmt.Sprintf("ev-causal-%x", sha256.Sum256([]byte(source+"\x00"+raw)))
 }
 
 func buildEvidenceProvenance(state *workflowState) []EvidenceProvenance {

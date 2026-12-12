@@ -304,6 +304,11 @@ func buildConfig(logger *zap.Logger) (controller.Config, error) {
 		}
 	}
 
+	if viper.IsSet("runtime_trace_query") {
+		if err := viper.UnmarshalKey("runtime_trace_query", &cfg.RuntimeTraces); err != nil {
+			return cfg, fmt.Errorf("invalid runtime_trace_query config: %w", err)
+		}
+	}
 	if viper.IsSet("agent") {
 		if err := viper.UnmarshalKey("agent", &cfg.Agent); err != nil {
 			logger.Warn("failed to parse agent config", zap.Error(err))

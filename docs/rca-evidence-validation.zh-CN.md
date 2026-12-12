@@ -27,6 +27,8 @@
 
 复现时在两个干净检出分别运行 `make validate-effectiveness`；在 `manifest.json` 核对运行身份，在工作流 `report.json` 核对输入和评分哈希、逐例候选及传播链。合成回放不能证明真实 GPU、业务恢复或生产规模下的诊断质量。
 
+[P0-A：可选运行时 Trace 证据与同口径复测](runtime-trace-rca.md) 已提供 Jaeger 查询适配器与闭环软件测试。上面的结果仍是历史基线。
+
 ## 下一阶段的验收顺序
 
 | 优先 | 要证明什么 | 最小证据 |

@@ -4,6 +4,9 @@
 
 ### RCA evidence
 
+- Added optional Jaeger v3 runtime dependency observations and bounded, trace-backed propagation hypotheses. [Configuration and validation](docs/runtime-trace-rca.md)
+- Deduplicate equivalent candidate mechanisms only when observed support is covered and counterevidence is unchanged.
+
 - Keep uncorroborated alternatives out of the final ranked RCA list without changing the leading hypothesis.
 - Require scoped anomaly onsets and observed caller dependencies for cross-service propagation hypotheses. Link the selected path to its source evidence without overriding the workflow's leading diagnosis. [Validation and limitations](docs/rca-evidence-validation.zh-CN.md)
 

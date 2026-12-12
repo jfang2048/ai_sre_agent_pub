@@ -31,10 +31,11 @@ type Edge struct {
 
 // Input is the unified graph built from topology, lineage, security, runtime, and change evidence.
 type Input struct {
-	Nodes        []Node   `json:"nodes"`
-	Edges        []Edge   `json:"edges"`
-	SymptomNodes []string `json:"symptom_nodes,omitempty"`
-	ImpactScope  []string `json:"impact_scope,omitempty"`
+	ClockSkew    time.Duration `json:"-"`
+	Nodes        []Node        `json:"nodes"`
+	Edges        []Edge        `json:"edges"`
+	SymptomNodes []string      `json:"symptom_nodes,omitempty"`
+	ImpactScope  []string      `json:"impact_scope,omitempty"`
 }
 
 // Candidate is one scored probable-cause candidate.
@@ -94,7 +95,7 @@ func Analyze(in Input) Analysis {
 		switch {
 		case edge.Kind == "emits" && symptom:
 			edges = append(edges, edge)
-		case canPropagate(edge.Kind, source.Onset, target.Onset):
+		case canPropagate(edge.Kind, source.Onset, target.Onset, in.ClockSkew):
 			edges = append(edges, edge)
 			outbound[edge.Source] = append(outbound[edge.Source], edge)
 			inbound[edge.Target] = append(inbound[edge.Target], edge)
@@ -175,15 +176,25 @@ func Analyze(in Input) Analysis {
 // A dependency edge already points from the provider towards its consumer.
 // A dependency admits a propagation hypothesis only when source onsets
 // establish a strict order. Containment and connection alone are not causes.
-func canPropagate(kind string, before, after time.Time) bool {
+func canPropagate(kind string, before, after time.Time, skew time.Duration) bool {
 	switch kind {
 	case "dependency":
-		return !before.IsZero() && !after.IsZero() && before.Before(after)
+		return DependencyOrdered(before, after, skew)
 	case "changes", "causes", "impacts", "propagates_to":
 		return before.IsZero() || after.IsZero() || !after.Before(before)
 	default:
 		return false
 	}
+}
+
+// DependencyOrdered compares source-observed anomaly completions. A zero
+// budget requires strict ordering; a positive budget allows bounded clock
+// disagreement without modifying the source timestamps.
+func DependencyOrdered(upstream, downstream time.Time, skew time.Duration) bool {
+	if upstream.IsZero() || downstream.IsZero() || skew < 0 || skew > 250*time.Millisecond {
+		return false
+	}
+	return upstream.Before(downstream) || (skew > 0 && !upstream.After(downstream.Add(skew)))
 }
 
 func rankNode(node Node, outbound, inbound []Edge, symptoms map[string]struct{}) (float64, []string, float64) {

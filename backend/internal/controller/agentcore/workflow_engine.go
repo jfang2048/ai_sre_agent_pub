@@ -21,6 +21,7 @@ import (
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/ingest"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/logindex"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/rag"
+	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/tracequery"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/time/rate"
@@ -46,6 +47,8 @@ type WorkflowEngine struct {
 	llmLimiter *rate.Limiter
 	metaLogger *zap.Logger
 	telemetry  *workflowTelemetry
+
+	runtimeTraces *tracequery.Jaeger
 
 	processTree             *ProcessTree
 	baseline                *BaselineEngine
@@ -1612,6 +1615,9 @@ type workflowState struct {
 	dryRun        bool
 	freshReadOnly bool
 	now           time.Time
+
+	runtimeTrace       *tracequery.Report
+	runtimeTraceAnchor tracequery.Service
 
 	stages      []PipelineStageResult
 	toolCalls   []WorkflowToolCall
@@ -4556,7 +4562,7 @@ func (e *WorkflowEngine) stepGenerateHypotheses(_ context.Context, state *workfl
 	return nil
 }
 
-func (e *WorkflowEngine) stepCollectEvidence(_ context.Context, state *workflowState) error {
+func (e *WorkflowEngine) stepCollectEvidence(ctx context.Context, state *workflowState) error {
 	evidence := make([]RCAEvidence, 0, 24)
 	for _, signal := range state.incident.GroupedSignals {
 		evidence = append(evidence, RCAEvidence{
@@ -4721,6 +4727,7 @@ func (e *WorkflowEngine) stepCollectEvidence(_ context.Context, state *workflowS
 		}
 	}
 
+	e.collectRuntimeTraces(ctx, state)
 	causal, pathEvidence := buildCausalAnalysis(state, evidence)
 	state.causal = causal
 	// Keep path evidence inspectable without assigning a graph edge to an unrelated hypothesis by text.
@@ -5711,6 +5718,8 @@ func (e *WorkflowEngine) stepFinalizeRCA(ctx context.Context, state *workflowSta
 		CausalPath:               append([]string(nil), structured.CausalPath...),
 		CausalPathRootEntity:     state.causal.SuspectedRootCauseEntity,
 		CausalPathEvidenceIDs:    append([]string(nil), state.causal.CauseEvidenceIDs...),
+		RuntimeTraceEvidence:     state.runtimeTrace,
+		CausalPathAlternatives:   causalPathAlternatives(state),
 		ImpactPath:               append([]string(nil), state.causal.ImpactPath...),
 		ImpactScope:              append([]string(nil), structured.ImpactScope...),
 		Uncertainty:              append([]UncertaintyComponent(nil), structured.Uncertainty...),
