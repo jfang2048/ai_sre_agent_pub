@@ -36,20 +36,30 @@ func Normalize(cfg Config, event RawEvent, fallback time.Time) (Entry, bool) {
 
 	parsed := parseMessage(message, fallback)
 
+	sourceTimestamp := event.Timestamp
+	if event.ObservationTimestampOnly {
+		sourceTimestamp = parsed.timestamp
+	}
+	rawPID := firstNonEmpty(event.PID, parsed.pid)
+	pid := normalizePID(rawPID)
+	// Invalid or truncated PIDs must not turn into a name-only match.
+	knownProcess := strings.TrimSpace(event.Process) != "" || (parsed.process != "" && pid != "")
 	entry := Entry{
-		Timestamp:   pickTimestamp(event.Timestamp, parsed, fallback),
-		CollectorID: normalizeIdentity(event.CollectorID),
-		Hostname:    normalizeIdentity(event.Hostname),
-		Service:     normalizeName(firstNonEmpty(event.Service, parsed.service)),
-		Process:     normalizeName(firstNonEmpty(event.Process, parsed.process)),
-		PID:         normalizePID(firstNonEmpty(event.PID, parsed.pid)),
-		Level:       normalizeLevel(firstNonEmpty(event.Level, parsed.level)),
-		Source:      normalizeSource(firstNonEmpty(event.Source, parsed.source)),
-		Message:     normalizeMessage(firstNonEmpty(parsed.message, message), cfg.MaxMessageBytes),
-		Fingerprint: strings.TrimSpace(event.Fingerprint),
-		Count:       event.Count,
-		Labels:      mergeLabels(cfg, event.Labels, parsed.labels),
-		Metrics:     cloneMetrics(cfg, event.MetricSnapshot),
+		Timestamp:          pickTimestamp(event.Timestamp, parsed, fallback),
+		SourceTimestamp:    sourceTimestamp,
+		SourceProcessKnown: knownProcess && rawPID == pid,
+		CollectorID:        normalizeIdentity(event.CollectorID),
+		Hostname:           normalizeIdentity(event.Hostname),
+		Service:            normalizeName(firstNonEmpty(event.Service, parsed.service)),
+		Process:            normalizeName(firstNonEmpty(event.Process, parsed.process)),
+		PID:                pid,
+		Level:              normalizeLevel(firstNonEmpty(event.Level, parsed.level)),
+		Source:             normalizeSource(firstNonEmpty(event.Source, parsed.source)),
+		Message:            normalizeMessage(firstNonEmpty(parsed.message, message), cfg.MaxMessageBytes),
+		Fingerprint:        strings.TrimSpace(event.Fingerprint),
+		Count:              event.Count,
+		Labels:             mergeLabels(cfg, event.Labels, parsed.labels),
+		Metrics:            cloneMetrics(cfg, event.MetricSnapshot),
 	}
 
 	if entry.Timestamp.IsZero() {

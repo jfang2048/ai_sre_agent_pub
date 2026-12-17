@@ -1298,7 +1298,7 @@ func mergeLLMIntoState(state *workflowState) {
 				// process attribution; the LLM may add detail but must not wash out
 				// measured process evidence by averaging it with an unsupported low score.
 				old := state.hypotheses[i].Confidence
-				if strings.HasPrefix(state.hypotheses[i].ID, "h-process-cpu-") || strings.HasPrefix(state.hypotheses[i].ID, "h-database-process-") {
+				if isProcessAttributionHypothesis(state.hypotheses[i]) {
 					state.hypotheses[i].Confidence = clamp01(maxFloat(old, lh.Confidence))
 				} else {
 					state.hypotheses[i].Confidence = clamp01((old + lh.Confidence) / 2)

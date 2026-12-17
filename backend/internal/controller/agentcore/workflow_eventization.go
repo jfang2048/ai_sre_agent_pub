@@ -51,7 +51,7 @@ func riskSignalProfiles() map[string]riskSignalProfile {
 		"memory_pressure": {medium: 72, high: 90, weight: 0.14, scope: "node", category: "runtime"},
 		// memory_leak_rate is computed from memory usage in percentage points
 		// per minute, so keep its thresholds in the same unit.
-		"memory_leak_rate":    {medium: 1, high: 4, weight: 0.12, scope: "process", category: "runtime"},
+		"memory_leak_rate":    {medium: 1, high: 4, weight: 0.12, scope: "node", category: "runtime"},
 		"io_latency":          {medium: 20, high: 80, weight: 0.18, scope: "node", category: "hardware"},
 		"service_latency":     {medium: 180, high: 400, weight: 0.16, scope: "service", category: "service"},
 		"io_pressure":         {medium: 5, high: 20, weight: 0.12, scope: "node", category: "runtime"},

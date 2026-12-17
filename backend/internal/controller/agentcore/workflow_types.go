@@ -1039,6 +1039,7 @@ type RCAHypothesis struct {
 	ID                       string   `json:"id"`
 	Rank                     int      `json:"rank"`
 	Title                    string   `json:"title"`
+	ProcessEntity            string   `json:"process_entity,omitempty"`
 	Confidence               float64  `json:"confidence"`
 	Description              string   `json:"description"`
 	EvidenceIDs              []string `json:"evidence_ids,omitempty"`

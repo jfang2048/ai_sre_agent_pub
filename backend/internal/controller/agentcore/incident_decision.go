@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -587,14 +588,14 @@ func generateDeterministicHypotheses(state *workflowState) []RCAHypothesis {
 }
 
 // processAttributedHypotheses promotes a root-cause candidate only when host
-// pressure is corroborated by a specific process and, for databases, matching
-// wait/connection evidence in the incident logs.
+// pressure is corroborated by a specific process and, for storage, a matching
+// observation from the scoped log index.
 func processAttributedHypotheses(state *workflowState) []RCAHypothesis {
 	if state == nil || state.metricsData.Node == nil {
 		return nil
 	}
 	var out []RCAHypothesis
-	for _, process := range topProcessResources(state.metricsData.Node, 10) {
+	for _, process := range attributionProcesses(state.metricsData.Node) {
 		if process == nil {
 			continue
 		}
@@ -611,24 +612,27 @@ func processAttributedHypotheses(state *workflowState) []RCAHypothesis {
 					confidence = 0.93
 				}
 				out = append(out, RCAHypothesis{
-					ID:          "h-process-cpu-" + sanitizeID(name),
-					Title:       "cpu scheduling contention in " + name,
-					Confidence:  confidence,
-					Description: fmt.Sprintf("CPU pressure is high and process %s is using %.1f%% CPU; process-level attribution distinguishes this workload from correlated host symptoms.", name, cpuPercent),
+					ID:            "h-process-cpu-" + sanitizeID(name),
+					Title:         "cpu scheduling contention in " + name,
+					ProcessEntity: name,
+					Confidence:    confidence,
+					Description:   fmt.Sprintf("CPU pressure is high and process %s is using %.1f%% CPU; process-level attribution distinguishes this workload from correlated host symptoms.", name, cpuPercent),
 				})
 			}
 		}
 
-		if !databaseProcessName(name) || !hasHighTriggeredSignal(state.riskSignals, "io", "disk") ||
-			!logsCorroborateDatabaseWait(state.logsData.Snippets) {
+		if !hasHighStoragePressure(state.riskSignals) {
 			continue
 		}
-		out = append(out, RCAHypothesis{
-			ID:          "h-database-process-" + sanitizeID(name),
-			Title:       "database connection saturation in " + name,
-			Confidence:  0.90,
-			Description: fmt.Sprintf("Database process %s is present with high storage pressure, while incident logs report connection or request waits/timeouts; downstream service latency may be a propagation symptom.", name),
-		})
+		if process.StorageIOBytesPerSecond > 0 && processStorageLog(state, process) != nil {
+			out = append(out, RCAHypothesis{
+				ID:            "h-process-storage-" + sanitizeID(name),
+				Title:         "storage I/O contention in " + name,
+				ProcessEntity: name,
+				Confidence:    0.88,
+				Description:   "Host storage pressure coincides with measured process I/O and a scoped log reporting storage contention; this corroborates involvement, not the initiating cause.",
+			})
+		}
 	}
 	return out
 }
@@ -638,7 +642,7 @@ func processAttributionEvidence(state *workflowState) []RCAEvidence {
 		return nil
 	}
 	var evidence []RCAEvidence
-	for _, process := range topProcessResources(state.metricsData.Node, 10) {
+	for _, process := range attributionProcesses(state.metricsData.Node) {
 		if process == nil {
 			continue
 		}
@@ -653,18 +657,55 @@ func processAttributionEvidence(state *workflowState) []RCAEvidence {
 				MetricName: "node_process_cpu_percent", Value: cpuPercent, Timestamp: process.LastSeen,
 			})
 		}
-		if databaseProcessName(name) {
-			ioRate := processSignalMax(process, "rca_io_process_bytes_per_second", "node_process_io_bytes_per_second",
-				"rca_io_process_read_bytes_per_second", "node_process_io_read_bytes_per_second",
-				"rca_io_process_write_bytes_per_second", "node_process_io_write_bytes_per_second")
+		if log, ioRate := processStorageLog(state, process), process.StorageIOBytesPerSecond; ioRate > 0 && log != nil {
 			evidence = append(evidence, RCAEvidence{
-				ID: fmt.Sprintf("ev-process-database-%s", sanitizeID(name)), Kind: "process_resource", Source: "metrics_query",
-				Scope: "process", Entity: name, Summary: fmt.Sprintf("database process %s observed with %.1f bytes per second of IO", name, ioRate),
-				MetricName: "node_process_io_bytes_per_second", Value: ioRate, Timestamp: process.LastSeen,
+				ID: "ev-process-storage-" + sanitizeID(name), Kind: "process_resource", Source: "metrics_query",
+				Scope: "process", Entity: name, Summary: fmt.Sprintf("process %s observed with %.1f bytes per second of I/O", name, ioRate),
+				MetricName: "node_process_io_bytes_per_second", Value: ioRate, Timestamp: process.StorageIOObservedAt,
+			})
+			evidence = append(evidence, RCAEvidence{
+				ID: "ev-process-storage-log-" + sanitizeID(name), Kind: "process_storage_log", Source: "logs_query",
+				Scope: "process", Entity: name, Summary: "scoped log reports storage contention", Timestamp: log.timestamp,
+				SourceReference: fmt.Sprintf("logindex:%d", log.id),
 			})
 		}
 	}
 	return evidence
+}
+
+// Process name by itself is not a join key for multiple instances on the
+// collector. Do not select one of several namesakes or sanitized-ID collisions.
+func attributionProcesses(node *ingest.NodeSnapshot) []*ingest.ProcessResourceSample {
+	counts := make(map[string]int)
+	for _, process := range node.ProcessResources {
+		if process != nil {
+			counts[sanitizeID(processDisplayName(process))]++
+		}
+	}
+	rows := topProcessResources(node, 10)
+	return slices.DeleteFunc(rows, func(process *ingest.ProcessResourceSample) bool {
+		name := sanitizeID(processDisplayName(process))
+		return name == "" || counts[name] != 1
+	})
+}
+
+func processStorageLog(state *workflowState, process *ingest.ProcessResourceSample) *storageLogObservation {
+	if state.collectorID == "" || process.Name == "" || process.StorageIOObservedAt.IsZero() || process.StorageIOObservedAt.After(state.now) || state.window <= 0 {
+		return nil
+	}
+	start := state.now.Add(-min(state.window, 5*time.Minute))
+	if process.StorageIOObservedAt.Before(start) {
+		return nil
+	}
+	for i := range state.logsData.StorageObservations {
+		entry := &state.logsData.StorageObservations[i]
+		if entry.collector != state.collectorID || entry.process != process.Name || entry.timestamp.Before(start) ||
+			entry.timestamp.After(state.now) || (entry.pid != "" && entry.pid != process.PID) {
+			continue
+		}
+		return entry
+	}
+	return nil
 }
 
 func processSignalMax(process *ingest.ProcessResourceSample, names ...string) float64 {
@@ -692,14 +733,71 @@ func strongestTriggeredSignal(signals []JointRiskSignal, needle string) *JointRi
 	return strongest
 }
 
-func hasHighTriggeredSignal(signals []JointRiskSignal, needles ...string) bool {
-	for _, needle := range needles {
-		if signal := strongestTriggeredSignal(signals, needle); signal != nil &&
-			(signal.Severity == "high" || signal.Severity == "critical") {
+func hasHighStoragePressure(signals []JointRiskSignal) bool {
+	for _, signal := range signals {
+		if signal.Triggered && (signal.Severity == "high" || signal.Severity == "critical") &&
+			hasStorageEvidenceTerm(strings.ToLower(signal.ID+" "+signal.Name)) {
 			return true
 		}
 	}
 	return false
+}
+
+// A scoped log can identify who reported the wait even when no process I/O
+// sample can be joined to it. Do not infer a saturated pool, a process cause,
+// or a propagation path. The observation does not increase confidence.
+func linkStorageReporter(state *workflowState) {
+	if state.collectorID == "" || state.window <= 0 || !hasHighStoragePressure(state.riskSignals) {
+		return
+	}
+	start := state.now.Add(-min(state.window, 5*time.Minute))
+	var report *storageLogObservation
+	for i := range state.logsData.StorageObservations {
+		entry := &state.logsData.StorageObservations[i]
+		if entry.collector != state.collectorID || entry.timestamp.Before(start) || entry.timestamp.After(state.now) ||
+			entry.process == "" || entry.process != sanitizeID(entry.process) {
+			continue
+		}
+		if report != nil && report.process != entry.process {
+			return // multiple reporters: keep the node-level description
+		}
+		if report == nil || entry.timestamp.After(report.timestamp) {
+			report = entry
+		}
+	}
+	if report == nil {
+		return
+	}
+	for i := range state.hypotheses {
+		h := &state.hypotheses[i]
+		if h.Title != "storage io bottleneck" || len(h.ContradictingEvidenceIDs) > 0 {
+			continue
+		}
+		// Require independent host measurements in this hypothesis. A log
+		// alone cannot establish storage pressure or identify its source.
+		supported := slices.ContainsFunc(state.evidence, func(item RCAEvidence) bool {
+			return item.Kind == "metric_delta" && item.Scope == "node" && item.Entity == state.collectorID &&
+				slices.Contains(h.EvidenceIDs, item.ID) && hasStorageEvidenceTerm(strings.ToLower(item.MetricName)) &&
+				!item.Timestamp.Before(start) && !item.Timestamp.After(state.now)
+		})
+		if !supported {
+			continue
+		}
+		reporter := report.process
+		if databaseProcessName(reporter) {
+			reporter = "database " + reporter
+		}
+		h.Title += " reported by " + reporter
+		const id = "ev-storage-reporter"
+		h.EvidenceIDs = append([]string{id}, h.EvidenceIDs...)
+		state.evidence = append(state.evidence, RCAEvidence{
+			ID: id, Kind: "storage_reporter_log", Source: "logs_query",
+			Scope: "process", Entity: report.process, Timestamp: report.timestamp,
+			Summary:         "Scoped log reports storage contention; reporter is not necessarily the cause.",
+			SourceReference: fmt.Sprintf("logindex:%d", report.id),
+		})
+		return
+	}
 }
 
 func databaseProcessName(name string) bool {
@@ -738,29 +836,6 @@ func logsCorroborateProcess(snippets []string, process string, needles ...string
 	return false
 }
 
-func logsCorroborateDatabaseWait(snippets []string) bool {
-	for _, snippet := range snippets {
-		text := strings.ToLower(snippet)
-		tokens := strings.FieldsFunc(text, func(r rune) bool { return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') })
-		hasToken := func(want string) bool {
-			for _, token := range tokens {
-				if token == want {
-					return true
-				}
-			}
-			return false
-		}
-		mentionsDatabase := strings.Contains(text, "database") || strings.Contains(text, "postgres") ||
-			strings.Contains(text, "mysql") || strings.Contains(text, "connection pool") || hasToken("db")
-		mentionsWait := strings.Contains(text, "connection") || strings.Contains(text, "pool") ||
-			strings.Contains(text, "waiting") || strings.Contains(text, "timeout")
-		if mentionsDatabase && mentionsWait {
-			return true
-		}
-	}
-	return false
-}
-
 func updateHypothesesFromToolResult(state *workflowState, step AgentPlanStep, result workflowToolResult) {
 	if state == nil {
 		return
@@ -776,7 +851,7 @@ func updateHypothesesFromToolResult(state *workflowState, step AgentPlanStep, re
 				bump = 0.08
 			case strings.Contains(title, "memory") && hasTriggeredRiskSignalLike(state, "memory"):
 				bump = 0.08
-			case strings.Contains(title, "storage"), strings.Contains(title, "io"):
+			case hasStorageEvidenceTerm(title):
 				if hasTriggeredRiskSignalLike(state, "io", "disk") {
 					bump = 0.08
 				}
@@ -845,7 +920,7 @@ func rerankHypotheses(state *workflowState) {
 	storageWeight, cpuWeight := dominantResourceSignalWeights(state)
 	directProcessAttribution := false
 	for _, hypothesis := range state.hypotheses {
-		if strings.HasPrefix(hypothesis.ID, "h-process-cpu-") || strings.HasPrefix(hypothesis.ID, "h-database-process-") {
+		if isProcessAttributionHypothesis(hypothesis) {
 			directProcessAttribution = true
 			break
 		}
@@ -869,7 +944,7 @@ func rerankHypotheses(state *workflowState) {
 		}
 		// Direct, entity-level corroboration should outrank correlated host
 		// symptoms. The normal telemetry ceiling below still limits certainty.
-		if strings.HasPrefix(state.hypotheses[i].ID, "h-process-cpu-") || strings.HasPrefix(state.hypotheses[i].ID, "h-database-process-") {
+		if strings.HasPrefix(state.hypotheses[i].ID, "h-process-cpu-") {
 			state.hypotheses[i].Confidence = maxFloat(state.hypotheses[i].Confidence, 0.96)
 		}
 	}

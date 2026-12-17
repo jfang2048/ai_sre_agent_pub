@@ -873,13 +873,34 @@ func (t *metricsQueryTool) Run(_ context.Context, req workflowToolRequest) (work
 }
 
 type logsToolData struct {
-	Errors        uint64
-	Warnings      uint64
-	Total         uint64
-	Snippets      []string
-	Timeline      []logindex.TimelineBucket
-	RecentDeploys []string
-	SecurityHints []string
+	Errors              uint64
+	Warnings            uint64
+	Total               uint64
+	Snippets            []string
+	Timeline            []logindex.TimelineBucket
+	RecentDeploys       []string
+	SecurityHints       []string
+	StorageObservations []storageLogObservation `json:"-"`
+}
+
+type storageLogObservation struct {
+	id                      uint64
+	collector, process, pid string
+	timestamp               time.Time
+}
+
+// A corroborating log must describe storage wait/pressure, not just mention
+// the storage domain (e.g. "checkpoint completed"). It remains a log claim.
+func isStorageWaitLog(line string) bool {
+	if !hasStorageEvidenceTerm(line) {
+		return false
+	}
+	for _, term := range []string{"elevated", "latency", "timed out", "timeout", "blocked", "backlog", "slow", "waiting"} {
+		if strings.Contains(line, term) {
+			return true
+		}
+	}
+	return false
 }
 
 type changeToolData struct {
@@ -1205,6 +1226,14 @@ func (t *logsQueryTool) Run(_ context.Context, req workflowToolRequest) (workflo
 				data.Snippets = append(data.Snippets, truncateString(strings.TrimSpace(entry.Message), 180))
 			}
 			low := strings.ToLower(entry.Message)
+			if len(data.StorageObservations) < 10 && !entry.SourceTimestamp.IsZero() && entry.SourceProcessKnown &&
+				entry.Process != "" && entry.CollectorID == collectorID &&
+				collectorID != "" && !entry.Timestamp.IsZero() && (lvl == "warn" || lvl == "warning" || lvl == "error") &&
+				isStorageWaitLog(low) {
+				data.StorageObservations = append(data.StorageObservations, storageLogObservation{
+					id: entry.ID, collector: entry.CollectorID, process: entry.Process, pid: entry.PID, timestamp: entry.SourceTimestamp,
+				})
+			}
 			if looksLikeDeployChange(low) {
 				data.RecentDeploys = append(data.RecentDeploys, truncateString(strings.TrimSpace(entry.Message), 180))
 			}

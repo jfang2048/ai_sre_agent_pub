@@ -632,7 +632,9 @@ func mapLegacyWorkflowEvidence(state *workflowState) []evidencev1.Record {
 				{Kind: "legacy_evidence_id", ID: strings.TrimSpace(item.ID)},
 			},
 		}
-		if item.SourceReference != "" {
+		if item.SourceReference != "" && (item.Kind == "process_storage_log" || item.Kind == "storage_reporter_log") {
+			record.RawReferences = []evidencev1.RawReference{{Kind: "log_index_entry", ID: item.SourceReference}}
+		} else if item.SourceReference != "" {
 			record.Category = "topology"
 			record.Provenance = workflowEvidenceProvenance(state, item.Source, ToolTopology, "trusted_structured")
 			record.RawReferences = []evidencev1.RawReference{{Kind: "topology_source_evidence", ID: item.SourceReference}}
@@ -787,7 +789,7 @@ func confidenceForLegacyEvidence(item RCAEvidence) float64 {
 
 func trustClassForLegacyEvidence(item RCAEvidence) string {
 	switch item.Kind {
-	case "log_snippet":
+	case "log_snippet", "process_storage_log", "storage_reporter_log":
 		return "untrusted_text"
 	case "knowledge_retrieval":
 		return "external_knowledge"

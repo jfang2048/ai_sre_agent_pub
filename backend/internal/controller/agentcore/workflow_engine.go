@@ -4730,6 +4730,13 @@ func (e *WorkflowEngine) stepCollectEvidence(ctx context.Context, state *workflo
 	e.collectRuntimeTraces(ctx, state)
 	causal, pathEvidence := buildCausalAnalysis(state, evidence)
 	state.causal = causal
+	if state.runtimeTrace != nil && state.runtimeTrace.Status == "supported_wait_observed" {
+		if len(causal.CausePath) == 0 {
+			state.runtimeTrace.Status = "unresolved_onset_or_order"
+		} else {
+			state.runtimeTrace.Status = "propagation_hypothesis"
+		}
+	}
 	// Keep path evidence inspectable without assigning a graph edge to an unrelated hypothesis by text.
 	assignEvidenceToHypotheses(state.hypotheses, evidence)
 	state.evidence = append(evidence, pathEvidence...)
@@ -5641,6 +5648,9 @@ func (e *WorkflowEngine) stepFinalizeRCA(ctx context.Context, state *workflowSta
 		state.hypotheses = state.hypotheses[:e.cfg.MaxHypotheses]
 	}
 
+	// Identify the reporter only after ranking: untrusted log metadata
+	// must not affect confidence, retention, or planned actions.
+	linkStorageReporter(state)
 	for i := range state.hypotheses {
 		if len(state.hypotheses[i].EvidenceIDs) > 10 {
 			state.hypotheses[i].EvidenceIDs = state.hypotheses[i].EvidenceIDs[:10]
@@ -7103,11 +7113,13 @@ func assignEvidenceToHypotheses(hypotheses []RCAHypothesis, evidence []RCAEviden
 			continue
 		}
 		storage := hasStorageEvidenceTerm(title)
+		h := &hypotheses[idx]
 		for _, item := range evidence {
-			if strings.HasPrefix(hypotheses[idx].ID, "h-process-cpu-") && item.ID == "ev-process-cpu-"+strings.TrimPrefix(hypotheses[idx].ID, "h-process-cpu-") ||
-				strings.HasPrefix(hypotheses[idx].ID, "h-database-process-") && item.ID == "ev-process-database-"+strings.TrimPrefix(hypotheses[idx].ID, "h-database-process-") {
-				ids = append(ids, item.ID)
-				continue
+			if isProcessAttributionHypothesis(*h) {
+				if processObservationSupports(*h, item) {
+					ids = append(ids, item.ID)
+				}
+				continue // host pressure, symptom text and retrieval are not process observations
 			}
 			summary := strings.ToLower(item.Summary)
 			snippet := strings.ToLower(item.Snippet)
@@ -7142,7 +7154,7 @@ func assignEvidenceToHypotheses(hypotheses []RCAHypothesis, evidence []RCAEviden
 				ids = append(ids, item.ID)
 			}
 		}
-		if len(ids) > 0 {
+		if len(ids) > 0 || isProcessAttributionHypothesis(*h) {
 			hypotheses[idx].EvidenceIDs = dedupeStrings(ids)
 		}
 		if len(contradicting) > 0 {

@@ -68,26 +68,16 @@ func TestProcessAttributionRequiresCorroboratingPressure(t *testing.T) {
 		require.Equal(t, "ev-process-cpu-checkout-api", processAttributionEvidence(state)[0].ID)
 	})
 
-	t.Run("database process needs both storage pressure and wait evidence", func(t *testing.T) {
+	t.Run("downstream timeout cannot identify a saturated database pool", func(t *testing.T) {
 		state := &workflowState{
 			metricsData: metricsToolData{Node: &ingest.NodeSnapshot{ProcessResources: map[string]*ingest.ProcessResourceSample{
-				"postgres": {Name: "postgres", CategoryTotals: map[string]float64{"disk_io": 100}},
+				"postgres": {Name: "postgres", SignalValues: map[string]float64{"rca_io_process_bytes_per_second": 100}},
 			}}},
-			riskSignals: []JointRiskSignal{{ID: "io_latency", Triggered: true, Severity: "high", Score: 0.9}},
-			logsData:    logsToolData{Snippets: []string{"payment request timeout while waiting for checkout database connection"}},
+			riskSignals: []JointRiskSignal{{ID: "io_latency", Triggered: true, Severity: "high"}},
+			logsData:    logsToolData{Snippets: []string{"payment request timeout waiting for checkout database connection"}},
 		}
-
-		hypotheses := processAttributedHypotheses(state)
-		require.Len(t, hypotheses, 1)
-		require.Equal(t, "database connection saturation in postgres", hypotheses[0].Title)
-		require.Equal(t, "ev-process-database-postgres", processAttributionEvidence(state)[0].ID)
-
-		state.logsData.Snippets = []string{"postgres checkpoint completed"}
-		require.Empty(t, processAttributedHypotheses(state), "database process presence alone must not imply connection saturation")
-
-		state.logsData.Snippets = []string{"payment timeout while waiting on checkout database connection"}
-		state.metricsData.Node.ProcessResources["postgres"] = &ingest.ProcessResourceSample{Name: "postgres_exporter", CategoryTotals: map[string]float64{"disk_io": 100}}
-		require.Empty(t, processAttributedHypotheses(state), "database metrics exporters are not the database process")
+		require.Empty(t, processAttributedHypotheses(state))
+		require.Empty(t, processAttributionEvidence(state))
 	})
 
 	t.Run("low CPU severity does not promote process usage", func(t *testing.T) {
@@ -125,10 +115,10 @@ func TestFinalRankingUsesProcessEvidenceToBreakSymptomTie(t *testing.T) {
 		incident:    IncidentSynthesis{Confidence: 0.40},
 		riskSignals: []JointRiskSignal{{ID: "cpu_pressure", Triggered: true}},
 		hypotheses: []RCAHypothesis{
-			{ID: "h-process-cpu-checkout-api", Title: "cpu scheduling contention in checkout-api", Confidence: 0.30, EvidenceIDs: []string{"ev-process-cpu-checkout-api"}},
+			{ID: "h-process-cpu-checkout-api", Title: "cpu scheduling contention in checkout-api", ProcessEntity: "checkout-api", Confidence: 0.30, EvidenceIDs: []string{"ev-process-cpu-checkout-api"}},
 			{ID: "h-service-latency", Title: "service latency degradation", Confidence: 0.48},
 		},
-		evidence: []RCAEvidence{{ID: "ev-process-cpu-checkout-api", Kind: "process_resource", Entity: "checkout-api", Summary: "checkout-api process CPU usage 96%"}},
+		evidence: []RCAEvidence{{ID: "ev-process-cpu-checkout-api", Kind: "process_resource", Entity: "checkout-api", Scope: "process", MetricName: "node_process_cpu_percent", Value: 96, Summary: "checkout-api process CPU usage 96%"}},
 	}
 
 	rankFinalHypotheses(state)

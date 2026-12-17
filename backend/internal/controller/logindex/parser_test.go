@@ -3,6 +3,7 @@ package logindex
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFormatDetector_JSON(t *testing.T) {
@@ -413,5 +414,41 @@ func TestSafeSubString(t *testing.T) {
 
 	if !strings.HasSuffix(result, "...") {
 		t.Error("SafeSubString() should end with '...'")
+	}
+}
+
+func TestRCAKeepsSourceEventTimeSeparateFromLogObservation(t *testing.T) {
+	now := time.Now().UTC()
+	cfg := DefaultConfig()
+	event := RawEvent{Timestamp: now, ObservationTimestampOnly: true, CollectorID: "node", Process: "writer", Message: "warn elevated disk queue"}
+	entry, ok := Normalize(cfg, event, now)
+	if !ok || !entry.SourceTimestamp.IsZero() || !entry.Timestamp.Equal(now) || !entry.SourceProcessKnown {
+		t.Fatalf("tail-scan time is not a source event: %+v", entry)
+	}
+	event.ObservationTimestampOnly = false
+	entry, ok = Normalize(cfg, event, now)
+	if !ok || !entry.SourceTimestamp.Equal(now) {
+		t.Fatalf("explicit source event time lost: %+v", entry)
+	}
+}
+
+func TestRCARejectsInvalidSourcePID(t *testing.T) {
+	for _, tc := range []struct {
+		name, process, pid, message string
+		wantKnown                   bool
+	}{
+		{"explicit identity", "writer", "401", "warn disk latency", true},
+		{"no supplied PID", "writer", "", "warn disk latency", true},
+		{"invalid PID", "writer", "unknown", "warn disk latency", false},
+		{"truncated PID", "writer", "123456789012345678901", "warn disk latency", false},
+		{"parsed valid PID", "", "", `{"process":"writer","pid":401,"message":"warn disk latency"}`, true},
+		{"parsed invalid PID", "", "", `{"process":"writer","pid":"bad","message":"warn disk latency"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, ok := Normalize(DefaultConfig(), RawEvent{Process: tc.process, PID: tc.pid, Message: tc.message}, time.Now())
+			if !ok || entry.SourceProcessKnown != tc.wantKnown {
+				t.Fatalf("unexpected source process eligibility: %+v", entry)
+			}
+		})
 	}
 }

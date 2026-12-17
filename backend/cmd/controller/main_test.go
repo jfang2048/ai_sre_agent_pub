@@ -182,6 +182,7 @@ func TestBuildConfigReadsRuntimeTraceQuery(t *testing.T) {
 	configPath = filepath.Join(t.TempDir(), "controller.yaml")
 	raw := `runtime_trace_query:
   endpoint: "https://jaeger.example"
+  trust_domain: "example-domain"
   timeout: "2s"
   clock_skew: "50ms"
   collectors:
@@ -204,7 +205,7 @@ func TestBuildConfigReadsRuntimeTraceQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := cfg.RuntimeTraces
-	if got.Endpoint != "https://jaeger.example" || got.Timeout.String() != "2s" || got.ClockSkew.String() != "50ms" {
+	if got.Endpoint != "https://jaeger.example" || got.TrustDomain != "example-domain" || got.Timeout.String() != "2s" || got.ClockSkew.String() != "50ms" {
 		t.Fatalf("unexpected runtime trace configuration: %+v", got)
 	}
 	if len(got.Collectors) != 2 || got.Collectors[0].CollectorID != "Gateway-Node" ||

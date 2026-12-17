@@ -7,7 +7,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/causalgraph"
 	"github.com/jfang2048/ai_sre_agent_pub/internal/controller/ingest"
@@ -260,10 +259,8 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 	}
 	snapshot := state.topoData.Snapshot
 	impact := state.incident.ImpactedScope
-	var skew time.Duration
 	if state.runtimeTrace != nil {
 		snapshot = runtimeTraceSnapshot(state.runtimeTrace)
-		skew = state.runtimeTrace.ClockSkew
 		impact = []string{"service/" + state.runtimeTraceAnchor.ID()}
 	}
 	source := strings.TrimSpace(snapshot.Source)
@@ -314,14 +311,14 @@ func buildCausalAnalysis(state *workflowState, existing []RCAEvidence) (causalgr
 		}
 	}
 
-	input := causalgraph.Input{ClockSkew: skew}
+	var input causalgraph.Input
 	incoming := make(map[string]bool)
 	for _, relation := range snapshot.Edges {
 		consumer, consumerOK := nodes[relation.Source]
 		provider, providerOK := nodes[relation.Target]
 		kind := strings.ToLower(strings.TrimSpace(relation.Kind))
 		if (kind != "calls" && kind != "depends_on") || !consumerOK || !providerOK ||
-			!causalgraph.DependencyOrdered(provider.Onset, consumer.Onset, skew) ||
+			!causalgraph.DependencyOrdered(provider.Onset, consumer.Onset, 0) ||
 			relation.ObservedAt.IsZero() || relation.ObservedAt.Before(start) || relation.ObservedAt.After(state.now) ||
 			math.IsNaN(relation.Weight) || math.IsInf(relation.Weight, 0) || relation.Weight < 0 {
 			continue

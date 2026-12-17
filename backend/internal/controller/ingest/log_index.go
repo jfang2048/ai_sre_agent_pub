@@ -80,16 +80,17 @@ func (s *MemoryStore) indexLogFingerprintsLocked(node *NodeSnapshot, collectorID
 		}
 
 		event := logindex.RawEvent{
-			Timestamp:      timestamp,
-			CollectorID:    collectorID,
-			Hostname:       hostname,
-			Service:        serviceHint,
-			Source:         sourceHint,
-			Message:        message,
-			Fingerprint:    strings.TrimSpace(fingerprint.Fingerprint),
-			Count:          maxUint64(1, fingerprint.Count),
-			Labels:         labels,
-			MetricSnapshot: metricSnapshot,
+			Timestamp:                timestamp,
+			ObservationTimestampOnly: true, // fingerprint timestamp is the tail scan time, not necessarily event time
+			CollectorID:              collectorID,
+			Hostname:                 hostname,
+			Service:                  serviceHint,
+			Source:                   sourceHint,
+			Message:                  message,
+			Fingerprint:              strings.TrimSpace(fingerprint.Fingerprint),
+			Count:                    maxUint64(1, fingerprint.Count),
+			Labels:                   labels,
+			MetricSnapshot:           metricSnapshot,
 		}
 		events = append(events, event)
 	}

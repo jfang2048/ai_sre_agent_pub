@@ -31,7 +31,7 @@ func TestControllerRuntimeTraceEvidenceThroughFullRCAWorkflow(t *testing.T) {
 	cfg.Agent.LLMEnabled = false
 	cfg.Deployment.DataRoot = t.TempDir()
 	cfg.RuntimeTraces = tracequery.Config{
-		Endpoint: backend.URL, Collectors: []tracequery.CollectorBinding{
+		Endpoint: backend.URL, TrustDomain: "isolated-lab", Collectors: []tracequery.CollectorBinding{
 			{CollectorID: "collector-gateway", Service: tracequery.Service{Cluster: "prod", Namespace: "shop", Name: "gateway"}},
 		},
 	}

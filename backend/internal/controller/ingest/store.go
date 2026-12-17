@@ -125,6 +125,11 @@ type ProcessResourceSample struct {
 	CommPattern   string `json:"comm_pattern,omitempty"`
 	PodUID        string `json:"pod_uid,omitempty"`
 
+	// Only explicit timestamped process metrics may refresh RCA storage evidence.
+	// Batch receipt time and process fallback payloads have no equivalent guarantee.
+	StorageIOObservedAt     time.Time `json:"storage_io_observed_at,omitzero"`
+	StorageIOBytesPerSecond float64   `json:"storage_io_bytes_per_second,omitempty"`
+
 	SignalValues    map[string]float64 `json:"signal_values,omitempty"`    // latest values
 	SignalTotals    map[string]float64 `json:"signal_totals,omitempty"`    // cumulative totals (delta for counters)
 	SignalFrequency map[string]uint64  `json:"signal_frequency,omitempty"` // observation count
@@ -802,6 +807,10 @@ func (s *MemoryStore) StoreMetrics(collectorID string, metrics []*telemetryv1.Me
 				applyProcessContextFromMetric(process, metric)
 				categories := metricCategories(metric)
 				recordProcessSignal(process, metric.Name, metric.Value, categories, 1, receivedAt)
+				// A PID alone could borrow its name from an unrelated log.
+				if name != "" && name == process.Name {
+					recordProcessStorageObservation(process, metric, receivedAt)
+				}
 			}
 		}
 
@@ -1692,6 +1701,11 @@ func ensureProcessResource(node *NodeSnapshot, pid, name string) *ProcessResourc
 	}
 	if process.Name == "" && name != "" {
 		process.Name = name
+	} else if name != "" && name != process.Name {
+		// PID reuse or conflicting identity: preserve cumulative accounting,
+		// but never attribute storage activity across process names.
+		process.StorageIOObservedAt = time.Time{}
+		process.StorageIOBytesPerSecond = 0
 	}
 	return process
 }
@@ -2062,6 +2076,28 @@ func ebpfProcessCategory(eventType string) string {
 		return "gpu"
 	default:
 		return ""
+	}
+}
+
+func recordProcessStorageObservation(process *ProcessResourceSample, metric *telemetryv1.Metric, receivedAt time.Time) {
+	switch metric.Name {
+	case "rca_io_process_bytes_per_second", "node_process_io_bytes_per_second",
+		"rca_io_process_read_bytes_per_second", "node_process_io_read_bytes_per_second",
+		"rca_io_process_write_bytes_per_second", "node_process_io_write_bytes_per_second":
+	default:
+		return
+	}
+	if metric.TimestampUnixNano <= 0 || !finiteMetricValue(metric.Value) || metric.Value < 0 {
+		return
+	}
+	at := time.Unix(0, metric.TimestampUnixNano).UTC()
+	if at.After(receivedAt) || at.Before(process.StorageIOObservedAt) {
+		return
+	}
+	if at.Equal(process.StorageIOObservedAt) {
+		process.StorageIOBytesPerSecond = max(process.StorageIOBytesPerSecond, metric.Value)
+	} else {
+		process.StorageIOObservedAt, process.StorageIOBytesPerSecond = at, metric.Value
 	}
 }
 

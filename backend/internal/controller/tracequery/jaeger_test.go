@@ -16,7 +16,7 @@ import (
 var anchorFixture = Service{"production", "shop", "gateway"}
 
 func testConfig(endpoint string) Config {
-	return Config{Endpoint: endpoint, Collectors: []CollectorBinding{{CollectorID: "node-1", Service: anchorFixture}}}
+	return Config{Endpoint: endpoint, TrustDomain: "test-domain", Collectors: []CollectorBinding{{CollectorID: "node-1", Service: anchorFixture}}}
 }
 
 func TestJaegerBoundsAndHTTPFailures(t *testing.T) {
@@ -49,7 +49,7 @@ func TestJaegerBoundsAndHTTPFailures(t *testing.T) {
 			j, err := NewJaeger(testConfig(server.URL))
 			require.NoError(t, err)
 			now := time.Now()
-			_, err = j.Observe(context.Background(), anchorFixture, now.Add(-time.Minute), now)
+			_, err = j.Observe(context.Background(), Request{CollectorID: "node-1", Start: now.Add(-time.Minute), End: now, MaxResults: 64})
 			require.ErrorContains(t, err, tt.reason)
 		})
 	}
@@ -76,7 +76,7 @@ func TestJaegerDeadlineAndNoQueuedQueries(t *testing.T) {
 	defer cancel()
 	for range 2 {
 		go func() {
-			_, err := j.Observe(ctx, anchorFixture, now.Add(-time.Minute), now)
+			_, err := j.Observe(ctx, Request{CollectorID: "node-1", Start: now.Add(-time.Minute), End: now, MaxResults: 64})
 			errs <- err
 		}()
 	}
@@ -87,7 +87,7 @@ func TestJaegerDeadlineAndNoQueuedQueries(t *testing.T) {
 			t.Fatal("configured queries did not reach isolated server")
 		}
 	}
-	_, err = j.Observe(context.Background(), anchorFixture, now.Add(-time.Minute), now)
+	_, err = j.Observe(context.Background(), Request{CollectorID: "node-1", Start: now.Add(-time.Minute), End: now, MaxResults: 64})
 	require.ErrorContains(t, err, "concurrency limit")
 	cancel()
 	for range 2 {
@@ -97,7 +97,7 @@ func TestJaegerDeadlineAndNoQueuedQueries(t *testing.T) {
 	j, err = NewJaeger(cfg)
 	require.NoError(t, err)
 	start := time.Now()
-	_, err = j.Observe(context.Background(), anchorFixture, now.Add(-time.Minute), now)
+	_, err = j.Observe(context.Background(), Request{CollectorID: "node-1", Start: now.Add(-time.Minute), End: now, MaxResults: 64})
 	require.Error(t, err)
 	require.Less(t, time.Since(start), time.Second)
 }
@@ -135,7 +135,7 @@ func TestJaegerDistinguishesEmptyTraceSearchFromMissingRoute(t *testing.T) {
 		}))
 		j, err := NewJaeger(testConfig(server.URL))
 		require.NoError(t, err)
-		got, err := j.Observe(context.Background(), anchorFixture, now.Add(-time.Minute), now)
+		got, err := j.Observe(context.Background(), Request{CollectorID: "node-1", Start: now.Add(-time.Minute), End: now, MaxResults: 64})
 		server.Close()
 		if tt.empty {
 			require.NoError(t, err)
@@ -144,5 +144,82 @@ func TestJaegerDistinguishesEmptyTraceSearchFromMissingRoute(t *testing.T) {
 		} else {
 			require.ErrorContains(t, err, "404")
 		}
+	}
+}
+
+func TestJaegerDetectsWireSaturationBeforeFiltering(t *testing.T) {
+	now := time.Now().UTC()
+	body := fmt.Sprintf(`{"result":{"resourceSpans":[
+		{"resource":{"attributes":[
+			{"key":"service.name","value":{"stringValue":"gateway"}},
+			{"key":"sre.deployment.scope","value":{"stringValue":"other-tenant"}},
+			{"key":"k8s.cluster.name","value":{"stringValue":"production"}},
+			{"key":"k8s.namespace.name","value":{"stringValue":"shop"}}]},
+		"scopeSpans":[{"spans":[{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","kind":2,
+			"startTimeUnixNano":"%d","endTimeUnixNano":"%d"}]}]}]}}`, now.Add(-time.Second).UnixNano(), now.UnixNano())
+	got, err := decodeTraces([]byte(body), "test-domain", anchorFixture, now.Add(-time.Minute), now, 0, 1)
+	require.NoError(t, err)
+	require.Empty(t, got.traces, "response is outside the deployment domain")
+	require.True(t, got.saturated, "wire limit hit even after scope removes every trace")
+}
+
+func TestJaegerInvalidInstanceCannotBypassWireLimit(t *testing.T) {
+	now := time.Now().UTC()
+	for _, instance := range []string{strings.Repeat("x", 129), "   "} {
+		body := fmt.Sprintf(`{"result":{"resourceSpans":[
+			{"resource":{"attributes":[
+				{"key":"service.name","value":{"stringValue":"gateway"}},
+				{"key":"service.instance.id","value":{"stringValue":%q}},
+				{"key":"sre.deployment.scope","value":{"stringValue":"test-domain"}},
+				{"key":"k8s.cluster.name","value":{"stringValue":"production"}},
+				{"key":"k8s.namespace.name","value":{"stringValue":"shop"}}]},
+			"scopeSpans":[{"spans":[
+				{"traceId":"00000000000000000000000000000001","spanId":"0000000000000001","kind":2,
+				 "startTimeUnixNano":"%d","endTimeUnixNano":"%d"},
+				{"traceId":"00000000000000000000000000000002","spanId":"0000000000000002","kind":2,
+				 "startTimeUnixNano":"%d","endTimeUnixNano":"%d"}
+			]}]}]}}`, instance, now.Add(-time.Second).UnixNano(), now.UnixNano(), now.Add(-time.Second).UnixNano(), now.UnixNano())
+		got, err := decodeTraces([]byte(body), "test-domain", anchorFixture, now.Add(-time.Minute), now, 0, 2)
+		require.NoError(t, err)
+		require.True(t, got.saturated)
+		require.Len(t, got.traces, 2)
+		for _, tr := range got.traces {
+			for _, s := range tr {
+				require.Empty(t, s.instance, "invalid replica IDs must not qualify onset samples")
+			}
+		}
+	}
+}
+
+func TestWaitPairRequiresLocalSynchronousAncestry(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name, wrapperInstance, clientInstance string
+		wrapperKind                           int
+		want                                  bool
+	}{
+		{"local internal wrapper", "a", "a", 1, true},
+		{"different client replica", "a", "b", 1, false},
+		{"different wrapper replica", "b", "a", 1, false},
+		{"different server replica", "b", "b", 1, false},
+		{"producer", "a", "a", 4, false},
+		{"consumer", "a", "a", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeSpan := func(id, parent, instance string, kind int) span {
+				return span{ref: SpanRef{"trace", id}, parent: parent, service: anchorFixture,
+					instance: instance, kind: kind, start: now.Add(-time.Second), end: now}
+			}
+			callee := makeSpan("callee", "client", "c", 2)
+			callee.service.Name = "payment"
+			tr := trace{
+				"server":  makeSpan("server", "", "a", 2),
+				"wrapper": makeSpan("wrapper", "server", tc.wrapperInstance, tc.wrapperKind),
+				"client":  makeSpan("client", "wrapper", tc.clientInstance, 3),
+				"callee":  callee,
+			}
+			require.Equal(t, tc.want, len(pairedCalls(tr, 0)) == 1)
+			require.Equal(t, tc.want, localDurations(tr)[tr["server"].ref] == 0)
+		})
 	}
 }

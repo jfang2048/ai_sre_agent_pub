@@ -781,3 +781,60 @@ func TestNodeReturnsDefensiveCopiesForProcessesAndLogs(t *testing.T) {
 		assert.Equal(t, "oom", again.Logs[0].Fingerprint)
 	}
 }
+
+func TestProcessStorageObservationUsesSourceTimeAndSurvivesOnlyRelevantUpdates(t *testing.T) {
+	store := NewMemoryStore()
+	now := time.Now().UTC()
+	labels := []*telemetryv1.Label{{Key: "pid", Value: "401"}, {Key: "name", Value: "writer"}}
+	sample := func(name string, value float64, ts int64) *telemetryv1.Metric {
+		return &telemetryv1.Metric{Name: name, Value: value, TimestampUnixNano: ts, Labels: labels}
+	}
+	io := "node_process_io_read_bytes_per_second"
+	old := now.Add(-time.Hour)
+	store.StoreMetrics("collector", []*telemetryv1.Metric{sample(io, 10, old.UnixNano())}, now)
+	store.StoreMetrics("collector", []*telemetryv1.Metric{
+		sample("node_process_cpu_percent", 99, now.UnixNano()),
+		sample(io, 100, 0),
+		sample(io, 300, now.Add(time.Hour).UnixNano()),
+	}, now)
+	read := func() ProcessResourceSample {
+		for _, process := range store.Node("collector").ProcessResources {
+			if process.Name == "writer" {
+				return *process
+			}
+		}
+		t.Fatal("expected process evidence")
+		return ProcessResourceSample{}
+	}
+	assert.True(t, read().StorageIOObservedAt.Equal(old))
+	assert.Equal(t, 10.0, read().StorageIOBytesPerSecond)
+	store.StoreMetrics("collector", []*telemetryv1.Metric{sample(io, 0, now.UnixNano()), sample(io, 80, old.UnixNano())}, now)
+	assert.True(t, read().StorageIOObservedAt.Equal(now))
+	assert.Zero(t, read().StorageIOBytesPerSecond)
+}
+
+func TestProcessStorageObservationCannotBorrowPIDIdentity(t *testing.T) {
+	now := time.Now().UTC()
+	sample := func(name string) *telemetryv1.Metric {
+		return &telemetryv1.Metric{
+			Name: "node_process_io_read_bytes_per_second", Value: 100, TimestampUnixNano: now.UnixNano(),
+			Labels: []*telemetryv1.Label{{Key: "pid", Value: "401"}, {Key: "name", Value: name}},
+		}
+	}
+	t.Run("PID reused by a different process", func(t *testing.T) {
+		store := NewMemoryStore()
+		store.StoreMetrics("collector", []*telemetryv1.Metric{sample("writer")}, now)
+		store.StoreMetrics("collector", []*telemetryv1.Metric{sample("backup")}, now)
+		p := store.Node("collector").ProcessResources["pid|401"]
+		assert.Zero(t, p.StorageIOObservedAt)
+		assert.Zero(t, p.StorageIOBytesPerSecond)
+	})
+	t.Run("PID-only sample cannot use a name inferred from logs", func(t *testing.T) {
+		store := NewMemoryStore()
+		store.StoreLogs("collector", []*telemetryv1.LogFingerprint{{Example: "writer[401]: warn disk latency", Count: 1}}, now)
+		store.StoreMetrics("collector", []*telemetryv1.Metric{sample("")}, now)
+		p := store.Node("collector").ProcessResources["pid|401"]
+		assert.Equal(t, "writer", p.Name)
+		assert.Zero(t, p.StorageIOObservedAt)
+	})
+}

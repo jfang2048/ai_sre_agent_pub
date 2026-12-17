@@ -18,20 +18,23 @@ import (
 )
 
 const (
-	traceLimit      = 64 // per window
-	maxWireSpans    = 4096
-	maxJSONTokens   = 128 << 10
-	maxResponse     = 4 << 20 // per window, after decoding transport
-	maxWindow       = time.Hour
-	maxClockSkew    = 250 * time.Millisecond
-	maxQueryTimeout = 5 * time.Second // combined reference and recent query
+	traceLimit       = 64 // per window
+	maxWireSpans     = 4096
+	maxSpansPerTrace = 256
+	trustDomainAttr  = "sre.deployment.scope"
+	maxJSONTokens    = 128 << 10
+	maxResponse      = 4 << 20 // per window, after decoding transport
+	maxWindow        = time.Hour
+	maxClockSkew     = 250 * time.Millisecond
+	maxQueryTimeout  = 5 * time.Second // combined reference and recent query
 )
 
 type Config struct {
-	Endpoint   string             `yaml:"endpoint"`
-	Timeout    time.Duration      `yaml:"timeout"`
-	ClockSkew  time.Duration      `yaml:"clock_skew" mapstructure:"clock_skew"`
-	Collectors []CollectorBinding `yaml:"collectors"`
+	TrustDomain string             `yaml:"trust_domain" mapstructure:"trust_domain"`
+	Endpoint    string             `yaml:"endpoint"`
+	Timeout     time.Duration      `yaml:"timeout"`
+	ClockSkew   time.Duration      `yaml:"clock_skew" mapstructure:"clock_skew"`
+	Collectors  []CollectorBinding `yaml:"collectors"`
 }
 
 // CollectorBinding uses a scalar ID, not a YAML map key: the controller
@@ -52,14 +55,16 @@ type Service struct {
 func (s Service) ID() string { return s.Cluster + "/" + s.Namespace + "/" + s.Name }
 
 func (s Service) Valid() bool {
-	for _, part := range []string{s.Cluster, s.Namespace, s.Name} {
-		if len(part) == 0 || len(part) > 128 {
+	return validIdentityPart(s.Cluster) && validIdentityPart(s.Namespace) && validIdentityPart(s.Name)
+}
+
+func validIdentityPart(part string) bool {
+	if len(part) == 0 || len(part) > 128 {
+		return false
+	}
+	for _, c := range part {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') {
 			return false
-		}
-		for _, c := range part {
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') {
-				return false
-			}
 		}
 	}
 	return true
@@ -71,12 +76,12 @@ type SpanRef struct {
 }
 
 type span struct {
-	ref               SpanRef
-	parent, operation string
-	service           Service
-	kind              int
-	start, end        time.Time
-	failed            *bool
+	ref                         SpanRef
+	parent, operation, instance string
+	service                     Service
+	kind                        int
+	start, end                  time.Time
+	failed                      *bool
 }
 
 func (s span) duration() time.Duration { return s.end.Sub(s.start) }
@@ -84,12 +89,14 @@ func (s span) duration() time.Duration { return s.end.Sub(s.start) }
 type trace map[string]span
 
 type Jaeger struct {
-	endpoint *url.URL
-	client   *http.Client
-	timeout  time.Duration
-	skew     time.Duration
-	slots    chan struct{}
-	anchors  map[string]Service
+	endpoint    *url.URL
+	client      *http.Client
+	timeout     time.Duration
+	skew        time.Duration
+	slots       chan struct{}
+	anchors     map[string]Service
+	allowed     map[Service]bool
+	trustDomain string
 }
 
 // NewJaeger accepts an operator-owned query base URL. Query inputs can neither
@@ -109,10 +116,14 @@ func NewJaeger(cfg Config) (*Jaeger, error) {
 	if cfg.Timeout < 0 || cfg.Timeout > maxQueryTimeout || cfg.ClockSkew < 0 || cfg.ClockSkew > maxClockSkew {
 		return nil, errors.New("Jaeger query timeout or clock skew outside allowed limits")
 	}
+	if !validIdentityPart(cfg.TrustDomain) {
+		return nil, errors.New("Jaeger query requires a trusted deployment scope")
+	}
 	if len(cfg.Collectors) == 0 || len(cfg.Collectors) > 256 {
 		return nil, errors.New("Jaeger query requires 1 to 256 explicit collector-to-service mappings")
 	}
 	anchors := make(map[string]Service, len(cfg.Collectors))
+	allowed := make(map[Service]bool, len(cfg.Collectors))
 	for _, binding := range cfg.Collectors {
 		id, service := binding.CollectorID, binding.Service
 		if id == "" || strings.TrimSpace(id) != id || len(id) > 128 || !service.Valid() {
@@ -122,6 +133,7 @@ func NewJaeger(cfg Config) (*Jaeger, error) {
 			return nil, errors.New("duplicate Jaeger collector binding")
 		}
 		anchors[id] = service
+		allowed[service] = true
 	}
 	return &Jaeger{
 		endpoint: u.JoinPath("api/v3/traces"),
@@ -134,7 +146,7 @@ func NewJaeger(cfg Config) (*Jaeger, error) {
 		timeout: cfg.Timeout,
 		skew:    cfg.ClockSkew,
 		slots:   make(chan struct{}, 2),
-		anchors: anchors,
+		anchors: anchors, allowed: allowed, trustDomain: cfg.TrustDomain,
 	}, nil
 }
 
@@ -175,39 +187,55 @@ type wireResourceSpans struct {
 	} `json:"scopeSpans"`
 }
 
-func (j *Jaeger) fetch(ctx context.Context, anchor Service, start, end time.Time) ([]trace, error) {
+type traceSample struct {
+	traces    []trace
+	saturated bool
+}
+
+func (j *Jaeger) fetch(ctx context.Context, anchor Service, start, end time.Time, limit int) (traceSample, error) {
 	u := *j.endpoint
 	q := u.Query()
 	q.Set("query.serviceName", anchor.Name)
 	q.Set("query.startTimeMin", start.UTC().Format(time.RFC3339Nano))
 	q.Set("query.startTimeMax", end.UTC().Format(time.RFC3339Nano))
-	q.Set("query.searchDepth", fmt.Sprint(traceLimit))
+	q.Set("query.searchDepth", strconv.Itoa(limit))
+	// The v2.23 gateway supports this exact JSON map. It is an index-side
+	// filter, not an authorization substitute; response scope is rechecked.
+	attrs, err := json.Marshal(map[string]string{
+		trustDomainAttr:      j.trustDomain,
+		"k8s.cluster.name":   anchor.Cluster,
+		"k8s.namespace.name": anchor.Namespace,
+	})
+	if err != nil {
+		return traceSample{}, err
+	}
+	q.Set("query.attributes", string(attrs))
 	q.Set("query.rawTraces", "true")
 	u.RawQuery = q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, errors.New("build Jaeger query request")
+		return traceSample{}, errors.New("build Jaeger query request")
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := j.client.Do(req)
 	if err != nil {
-		return nil, errors.New("Jaeger query request failed")
+		return traceSample{}, errors.New("Jaeger query request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusNotFound && isEmptyJaegerResult(resp.Body) {
-			return nil, nil
+			return traceSample{}, nil
 		}
-		return nil, fmt.Errorf("Jaeger query HTTP status %d", resp.StatusCode)
+		return traceSample{}, fmt.Errorf("Jaeger query HTTP status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(body) > maxResponse {
-		return nil, errors.New("Jaeger query response read failed or exceeded byte limit")
+		return traceSample{}, errors.New("Jaeger query response read failed or exceeded byte limit")
 	}
 	if err := boundJSON(ctx, body); err != nil {
-		return nil, err
+		return traceSample{}, err
 	}
-	return decodeTraces(body, anchor, start, end, j.skew)
+	return decodeTraces(body, j.trustDomain, anchor, start, end, j.skew, limit)
 }
 
 // Only the documented Jaeger empty-results envelope is absence of trace data.
@@ -242,10 +270,11 @@ func boundJSON(ctx context.Context, body []byte) error {
 	return errors.New("Jaeger response exceeded JSON complexity limit")
 }
 
-func decodeTraces(body []byte, anchor Service, start, end time.Time, skew time.Duration) ([]trace, error) {
+func decodeTraces(body []byte, domain string, anchor Service, start, end time.Time, skew time.Duration, limit int) (traceSample, error) {
 	d := json.NewDecoder(bytes.NewReader(body))
 	grouped := make(map[string]trace)
 	invalid := make(map[string]bool)
+	perTrace := make(map[string]int)
 	total, frames := 0, 0
 	for {
 		var m struct {
@@ -257,11 +286,11 @@ func decodeTraces(body []byte, anchor Service, start, end time.Time, skew time.D
 		if err := d.Decode(&m); errors.Is(err, io.EOF) {
 			break
 		} else if err != nil || m.Result == nil || len(m.Error) != 0 {
-			return nil, errors.New("invalid Jaeger query response envelope")
+			return traceSample{}, errors.New("invalid Jaeger query response envelope")
 		}
 		frames++
-		if frames > traceLimit {
-			return nil, errors.New("Jaeger query response exceeded frame limit")
+		if frames > limit {
+			return traceSample{}, errors.New("Jaeger query response exceeded frame limit")
 		}
 		for _, resource := range m.Result.Resources {
 			service := Service{
@@ -269,17 +298,27 @@ func decodeTraces(body []byte, anchor Service, start, end time.Time, skew time.D
 				Namespace: stringAttr(resource.Resource.Attrs, "k8s.namespace.name"),
 				Name:      stringAttr(resource.Resource.Attrs, "service.name"),
 			}
-			if service.Namespace == "" {
-				service.Namespace = stringAttr(resource.Resource.Attrs, "service.namespace")
+			resourceDomain := stringAttr(resource.Resource.Attrs, trustDomainAttr)
+			instance := stringAttr(resource.Resource.Attrs, "service.instance.id")
+			if len(instance) > 128 || strings.TrimSpace(instance) == "" {
+				// Count every wire span, but do not infer onset for an unknown replica.
+				instance = ""
 			}
 			for _, scope := range resource.Scopes {
 				for _, w := range scope.Spans {
 					total++
 					if total > maxWireSpans {
-						return nil, errors.New("Jaeger query response exceeded span limit")
+						return traceSample{}, errors.New("Jaeger query response exceeded span limit")
 					}
 					traceID := normalizeID(w.TraceID, 16)
-					if traceID == "" || !service.Valid() || service.Cluster != anchor.Cluster {
+					if traceID == "" {
+						continue
+					}
+					perTrace[traceID]++
+					if perTrace[traceID] > maxSpansPerTrace || len(perTrace) > limit {
+						return traceSample{}, errors.New("Jaeger query response exceeded per-trace span or trace limit")
+					}
+					if resourceDomain != domain || !service.Valid() || service.Cluster != anchor.Cluster {
 						continue
 					}
 					id, parent := normalizeID(w.SpanID, 8), normalizeID(w.ParentID, 8)
@@ -290,28 +329,31 @@ func decodeTraces(body []byte, anchor Service, start, end time.Time, skew time.D
 					}
 					if grouped[traceID] == nil {
 						if len(grouped) == traceLimit {
-							return nil, errors.New("Jaeger query response exceeded trace limit")
+							return traceSample{}, errors.New("Jaeger query response exceeded trace limit")
 						}
 						grouped[traceID] = make(trace)
-					}
-					if _, seen := grouped[traceID][id]; seen {
-						invalid[traceID] = true // no choosing between conflicting parent links
-						continue
 					}
 
 					if len(w.Name) > 128 {
 						w.Name = "" // don't mix long untrusted operation labels into baselines
 					}
-					grouped[traceID][id] = span{
-						ref: SpanRef{traceID, id}, parent: parent, operation: w.Name,
+					s := span{
+						ref: SpanRef{traceID, id}, parent: parent, operation: w.Name, instance: instance,
 						service: service, kind: w.Kind, start: started, end: ended, failed: spanFailed(w),
 					}
+					if previous, seen := grouped[traceID][id]; seen {
+						if !sameSpan(previous, s) {
+							invalid[traceID] = true
+						}
+						continue
+					}
+					grouped[traceID][id] = s
 				}
 			}
 		}
 	}
 	if frames == 0 {
-		return nil, errors.New("empty Jaeger response body")
+		return traceSample{}, errors.New("empty Jaeger response body")
 	}
 	out := make([]trace, 0, len(grouped))
 	for id, tr := range grouped {
@@ -325,16 +367,33 @@ func decodeTraces(body []byte, anchor Service, start, end time.Time, skew time.D
 			}
 		}
 	}
-	return out, nil
+	return traceSample{traces: out, saturated: len(perTrace) == limit || frames == limit}, nil
+}
+
+func sameSpan(a, b span) bool {
+	if a.failed == nil || b.failed == nil {
+		if a.failed != b.failed {
+			return false
+		}
+	} else if *a.failed != *b.failed {
+		return false
+	}
+	a.failed, b.failed = nil, nil
+	return a == b
 }
 
 func stringAttr(attrs []wireAttr, key string) string {
+	var result string
+	found := false
 	for _, a := range attrs {
 		if a.Key == key {
-			return a.Value.String
+			if found {
+				return ""
+			} // duplicate identity attributes are ambiguous
+			result, found = a.Value.String, true
 		}
 	}
-	return ""
+	return result
 }
 
 func spanFailed(s wireSpan) *bool {

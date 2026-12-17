@@ -173,7 +173,7 @@ func (c *Controller) handleLogsIngest(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		timestamp := now
+		var timestamp time.Time
 		switch {
 		case item.TimestampUnixNano > 0:
 			timestamp = time.Unix(0, item.TimestampUnixNano).UTC()
@@ -185,21 +185,26 @@ func (c *Controller) handleLogsIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		receiptOnly := timestamp.IsZero()
+		if receiptOnly {
+			timestamp = now
+		}
 		labels := mergeLabels(baseLabels, sanitizeLabels(item.Labels))
 		events = append(events, logindex.RawEvent{
-			Timestamp:      timestamp,
-			CollectorID:    collectorID,
-			Hostname:       hostname,
-			Service:        firstNonEmpty(item.Service, service),
-			Process:        item.Process,
-			PID:            item.PID,
-			Level:          item.Level,
-			Source:         firstNonEmpty(item.Source, source),
-			Message:        message,
-			Fingerprint:    strings.TrimSpace(item.Fingerprint),
-			Count:          item.Count,
-			Labels:         labels,
-			MetricSnapshot: sanitizeMetrics(item.Metrics),
+			Timestamp:                timestamp,
+			ObservationTimestampOnly: receiptOnly,
+			CollectorID:              collectorID,
+			Hostname:                 hostname,
+			Service:                  firstNonEmpty(item.Service, service),
+			Process:                  item.Process,
+			PID:                      item.PID,
+			Level:                    item.Level,
+			Source:                   firstNonEmpty(item.Source, source),
+			Message:                  message,
+			Fingerprint:              strings.TrimSpace(item.Fingerprint),
+			Count:                    item.Count,
+			Labels:                   labels,
+			MetricSnapshot:           sanitizeMetrics(item.Metrics),
 		})
 	}
 

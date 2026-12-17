@@ -81,3 +81,21 @@ func TestHandleLogsStatusAndMethodGuards(t *testing.T) {
 	ctrl.handleLogsIngest(ingestW, ingestReq)
 	require.Equal(t, http.StatusMethodNotAllowed, ingestW.Code)
 }
+
+func TestLogsIngestDoesNotPromoteReceiptTimeToSourceTime(t *testing.T) {
+	ctrl := &Controller{logIndex: logindex.NewIndex(logindex.DefaultConfig())}
+	body := []byte(`{"collector_id":"node-a","entries":[
+		{"process":"worker","message":"disk timeout"},
+		{"process":"worker","timestamp":"bad","message":"disk blocked"}
+	]}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs/ingest", bytes.NewReader(body))
+	w := httptest.NewRecorder()
+	ctrl.handleLogsIngest(w, req)
+	require.Equal(t, http.StatusAccepted, w.Code)
+	entries := ctrl.logIndex.Search(logindex.SearchQuery{CollectorID: "node-a"}).Entries
+	require.Len(t, entries, 2)
+	for _, entry := range entries {
+		require.False(t, entry.Timestamp.IsZero())
+		require.True(t, entry.SourceTimestamp.IsZero())
+	}
+}

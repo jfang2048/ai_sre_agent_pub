@@ -135,7 +135,23 @@ func hasLowConfidenceMultiDomainRollout(state *workflowState) bool {
 }
 
 func isProcessAttributionHypothesis(hypothesis RCAHypothesis) bool {
-	return strings.HasPrefix(hypothesis.ID, "h-process-cpu-") || strings.HasPrefix(hypothesis.ID, "h-database-process-")
+	return strings.HasPrefix(hypothesis.ID, "h-process-cpu-") || strings.HasPrefix(hypothesis.ID, "h-process-storage-")
+}
+
+func processObservationSupports(h RCAHypothesis, item RCAEvidence) bool {
+	if h.ProcessEntity == "" || item.Scope != "process" || h.ProcessEntity != item.Entity {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(h.ID, "h-process-cpu-"):
+		return item.Kind == "process_resource" && item.MetricName == "node_process_cpu_percent" && item.Value >= 70 &&
+			item.ID == "ev-process-cpu-"+sanitizeID(h.ProcessEntity)
+	case strings.HasPrefix(h.ID, "h-process-storage-"):
+		return (item.Kind == "process_resource" && item.MetricName == "node_process_io_bytes_per_second" && item.Value > 0 &&
+			item.ID == "ev-process-storage-"+sanitizeID(h.ProcessEntity)) ||
+			(item.Kind == "process_storage_log" && item.ID == "ev-process-storage-log-"+sanitizeID(h.ProcessEntity))
+	}
+	return false
 }
 
 func hasProcessAttributionEvidence(state *workflowState, hypothesis RCAHypothesis) bool {
@@ -146,15 +162,15 @@ func hasProcessAttributionEvidence(state *workflowState, hypothesis RCAHypothesi
 	for _, id := range hypothesis.EvidenceIDs {
 		evidenceIDs[id] = struct{}{}
 	}
+	hasMetric, hasStorageLog := false, false
 	for _, evidence := range state.evidence {
-		if evidence.Kind != "process_resource" {
+		if _, ok := evidenceIDs[evidence.ID]; !ok || !processObservationSupports(hypothesis, evidence) {
 			continue
 		}
-		if _, ok := evidenceIDs[evidence.ID]; ok {
-			return true
-		}
+		hasMetric = hasMetric || evidence.Kind == "process_resource"
+		hasStorageLog = hasStorageLog || evidence.Kind == "process_storage_log"
 	}
-	return false
+	return hasMetric && (!strings.HasPrefix(hypothesis.ID, "h-process-storage-") || hasStorageLog)
 }
 
 func finalHypothesisEvidenceBoost(state *workflowState, hypothesis RCAHypothesis) (float64, []string, string) {
@@ -284,7 +300,7 @@ func retainSupportedAlternatives(state *workflowState) {
 	observed := make(map[string]bool, len(state.evidence))
 	for _, item := range state.evidence {
 		switch item.Kind {
-		case "metric_delta", "process_resource", "runtime_security_event", "gpu_metric":
+		case "metric_delta", "process_resource", "process_storage_log", "runtime_security_event", "gpu_metric":
 			if item.ID != "" {
 				observed[item.ID] = true
 			}

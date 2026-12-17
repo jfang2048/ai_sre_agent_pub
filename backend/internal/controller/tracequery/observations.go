@@ -20,39 +20,57 @@ const (
 	Source          = "jaeger-v3"
 )
 
+const maxAdditionalOnsetQueries = 3
+
+// Request describes an investigation's authorized anchor and source window.
+// The deployment-owned binding, not a workflow prompt, supplies the identity.
+type Request struct {
+	CollectorID string
+	Start, End  time.Time
+	MaxResults  int
+}
+
 type Dependency struct {
-	ID             string    `json:"id"`
-	Caller         Service   `json:"caller"`
-	Callee         Service   `json:"callee"`
-	ObservedAt     time.Time `json:"observed_at"`
-	SupportAt      time.Time `json:"propagation_witness_at,omitzero"`
-	Requests       int       `json:"sampled_requests"`
-	StatusKnown    int       `json:"status_observations"`
-	Errors         *int      `json:"observed_errors,omitempty"`
-	LatencySamples int       `json:"latency_observations"`
-	P95            *float64  `json:"sample_p95_ms,omitempty"`
-	Quality        string    `json:"quality"`
-	Freshness      string    `json:"freshness"`
-	References     []SpanRef `json:"span_references"`
-	Support        []SpanRef `json:"propagation_witnesses,omitempty"`
+	ID                    string    `json:"id"`
+	Caller                Service   `json:"caller"`
+	Callee                Service   `json:"callee"`
+	ObservedAt            time.Time `json:"observed_at"`
+	SupportAt             time.Time `json:"propagation_witness_at,omitzero"`
+	FirstCallerCompletion time.Time `json:"first_caller_witness_completion,omitzero"`
+	FirstCalleeCompletion time.Time `json:"first_callee_witness_completion,omitzero"`
+	Requests              int       `json:"sampled_requests"`
+	Attempts              int       `json:"paired_attempts"`
+	StatusKnown           int       `json:"status_observations"`
+	Errors                *int      `json:"observed_errors,omitempty"`
+	LatencySamples        int       `json:"latency_observations"`
+	P95                   *float64  `json:"sample_p95_ms,omitempty"`
+	Quality               string    `json:"quality"`
+	Freshness             string    `json:"freshness"`
+	References            []SpanRef `json:"span_references"`
+	Support               []SpanRef `json:"propagation_witnesses,omitempty"`
 }
 
 type Anomaly struct {
-	Origin     bool
-	ID         string
-	ObservedAt time.Time
-	References []SpanRef
+	Onset          *Onset
+	operation      string
+	operationMixed bool
+	instance       string
+	instanceMixed  bool
+	Origin         bool
+	ID             string
 }
 
 type Report struct {
-	Status         string              `json:"status"`
-	WindowStart    time.Time           `json:"window_start,omitzero"`
-	WindowEnd      time.Time           `json:"window_end,omitzero"`
-	ReferenceStart time.Time           `json:"reference_start,omitzero"`
-	ReferenceEnd   time.Time           `json:"reference_end,omitzero"`
-	Dependencies   []Dependency        `json:"dependencies,omitempty"`
-	ClockSkew      time.Duration       `json:"-"`
-	Anomalies      map[Service]Anomaly `json:"-"`
+	TrustDomain     string              `json:"trust_domain,omitempty"`
+	QueryDurationMS float64             `json:"query_duration_ms"`
+	Status          string              `json:"status"`
+	WindowStart     time.Time           `json:"window_start,omitzero"`
+	WindowEnd       time.Time           `json:"window_end,omitzero"`
+	ReferenceStart  time.Time           `json:"reference_start,omitzero"`
+	ReferenceEnd    time.Time           `json:"reference_end,omitzero"`
+	Dependencies    []Dependency        `json:"dependencies,omitempty"`
+	ClockSkew       time.Duration       `json:"-"`
+	Anomalies       map[Service]Anomaly `json:"-"`
 }
 
 type pairedCall struct {
@@ -63,22 +81,31 @@ type dependencyKey struct{ caller, callee Service }
 type serverKey struct {
 	service   Service
 	operation string
+	instance  string
 }
 type clientKey struct {
 	relation  dependencyKey
 	operation string
+	instance  string
 }
 
-func (p pairedCall) key() dependencyKey   { return dependencyKey{p.caller.service, p.callee.service} }
-func (p pairedCall) clientKey() clientKey { return clientKey{p.key(), p.client.operation} }
-func (s span) serverKey() serverKey       { return serverKey{s.service, s.operation} }
+func (p pairedCall) key() dependencyKey { return dependencyKey{p.caller.service, p.callee.service} }
+func (p pairedCall) clientKey() clientKey {
+	return clientKey{p.key(), p.client.operation, p.client.instance}
+}
+func (s span) serverKey() serverKey { return serverKey{s.service, s.operation, s.instance} }
 
 // Observe queries two samples of the same ingress service: the earlier half
 // supplies a reference by operation; the later half supplies recent evidence.
 // A busy adapter refuses rather than queueing up additional workflow requests.
-func (j *Jaeger) Observe(ctx context.Context, anchor Service, start, end time.Time) (Report, error) {
-	if !anchor.Valid() || !start.Before(end) {
-		return Report{}, errors.New("invalid or unscoped trace observation request")
+func (j *Jaeger) Observe(ctx context.Context, req Request) (Report, error) {
+	anchor, ok := j.Anchor(req.CollectorID)
+	if !ok {
+		return Report{Status: "unmapped_collector"}, nil
+	}
+	start, end, limit := req.Start, req.End, req.MaxResults
+	if !start.Before(end) || limit < 1 || limit > traceLimit {
+		return Report{}, errors.New("invalid or unbounded trace observation request")
 	}
 	if end.Sub(start) > maxWindow {
 		start = end.Add(-maxWindow)
@@ -89,19 +116,62 @@ func (j *Jaeger) Observe(ctx context.Context, anchor Service, start, end time.Ti
 	default:
 		return Report{}, errors.New("Jaeger observation concurrency limit reached")
 	}
+	timer := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, j.timeout)
 	defer cancel()
 	mid := start.Add(end.Sub(start) / 2)
-	reference, err := j.fetch(ctx, anchor, start, mid)
+	reference, err := j.fetch(ctx, anchor, start, mid, limit)
 	if err != nil {
 		return Report{}, err
 	}
-	current, err := j.fetch(ctx, anchor, mid, end)
+	current, err := j.fetch(ctx, anchor, mid, end, limit)
 	if err != nil {
 		return Report{}, err
 	}
-	data := summarize(anchor, reference, current, end, j.skew)
+	data := summarize(anchor, reference.traces, current.traces, end, j.skew)
 	data.ReferenceStart, data.ReferenceEnd, data.WindowStart, data.WindowEnd, data.ClockSkew = start, mid, mid, end, j.skew
+	data.TrustDomain = j.trustDomain
+	if reference.saturated || current.saturated {
+		data.Status = "observation_limit"
+		data.QueryDurationMS = float64(time.Since(timer)) / float64(time.Millisecond)
+		return data, nil
+	}
+
+	// Dependency witnesses and onset observations solve different problems.
+	// Ingress traces alone only see all downstream services after a caller
+	// samples them. Exact bound service queries can observe earlier healthy
+	// and degraded calls independently without expanding discovery scope.
+	var services []Service
+	for service := range data.Anomalies {
+		services = append(services, service)
+	}
+	slices.SortFunc(services, func(a, b Service) int { return cmp.Compare(a.ID(), b.ID()) })
+	lookups := 0
+	for _, service := range services {
+		anomaly := data.Anomalies[service]
+		if anomaly.operationMixed || anomaly.operation == "" || anomaly.instanceMixed || anomaly.instance == "" {
+			continue
+		}
+		var samples []trace
+		if service == anchor {
+			samples = append(slices.Clone(reference.traces), current.traces...)
+		} else {
+			if !j.allowed[service] || lookups >= maxAdditionalOnsetQueries || ctx.Err() != nil {
+				continue
+			}
+			lookups++
+			sample, err := j.fetch(ctx, service, start, end, limit)
+			if err != nil || sample.saturated {
+				continue // a capped sample may omit the last normal or first elevated observation
+			}
+			samples = sample.traces
+		}
+		if onset, ok := estimateOnset(samples, service, anomaly.operation, anomaly.instance, mid, end); ok {
+			anomaly.Onset = &onset
+			data.Anomalies[service] = anomaly
+		}
+	}
+	data.QueryDurationMS = float64(time.Since(timer)) / float64(time.Millisecond)
 	return data, nil
 }
 
@@ -111,12 +181,15 @@ func localServerAncestor(tr trace, child span) (span, bool) {
 	// malformed/cyclic ancestry.
 	for depth := 0; depth < 8 && parent != ""; depth++ {
 		ancestor, ok := tr[parent]
-		if !ok || ancestor.service != child.service || ancestor.kind == 3 ||
+		if !ok || ancestor.service != child.service || ancestor.instance != child.instance ||
 			child.start.Before(ancestor.start) || child.end.After(ancestor.end) {
 			break
 		}
 		if ancestor.kind == 2 {
 			return ancestor, true
+		}
+		if ancestor.kind != 1 { // only INTERNAL wrappers preserve a synchronous local call
+			break
 		}
 		parent = ancestor.parent
 	}
@@ -302,7 +375,7 @@ func summarize(anchor Service, reference, current []trace, end time.Time, skew t
 		})
 		dep := Dependency{
 			ID: scopedID("dependency", key.caller, key.callee), Caller: key.caller, Callee: key.callee,
-			ObservedAt: pairs[0].client.end, Requests: len(pairs), LatencySamples: len(pairs),
+			ObservedAt: pairs[0].client.end, Attempts: len(pairs),
 			Quality: "paired_trace_sample", Freshness: "stale",
 		}
 		if fresh(dep.ObservedAt, end) {
@@ -311,16 +384,23 @@ func summarize(anchor Service, reference, current []trace, end time.Time, skew t
 		delays := make([]time.Duration, 0, len(pairs))
 		confirmed := make(map[string]pairedCall, minCurrent)
 		observedErrors := 0
-		for index, p := range pairs {
-			delays = append(delays, p.client.duration())
-			if p.client.failed != nil {
-				dep.StatusKnown++
-				if *p.client.failed {
-					observedErrors++
+		episodes := make(map[SpanRef]bool)
+		for _, p := range pairs {
+			// A repeated call from the same SERVER span is not another
+			// independent request. Sample the latest paired attempt for
+			// that caller request, while keeping the observed attempt count.
+			if !episodes[p.caller.ref] {
+				episodes[p.caller.ref] = true
+				delays = append(delays, p.client.duration())
+				if p.client.failed != nil {
+					dep.StatusKnown++
+					if *p.client.failed {
+						observedErrors++
+					}
 				}
-			}
-			if index < minCurrent {
-				dep.References = append(dep.References, p.caller.ref, p.client.ref, p.callee.ref)
+				if len(episodes) <= minCurrent {
+					dep.References = append(dep.References, p.caller.ref, p.client.ref, p.callee.ref)
+				}
 			}
 			id := p.client.ref.TraceID
 			if _, seen := confirmed[id]; onIngress[p.client.ref] && !seen && fresh(p.client.end, end) && fresh(p.caller.end, end) &&
@@ -328,6 +408,7 @@ func summarize(anchor Service, reference, current []trace, end time.Time, skew t
 				confirmed[id] = p
 			}
 		}
+		dep.Requests, dep.LatencySamples = len(episodes), len(delays)
 		if dep.StatusKnown > 0 {
 			dep.Errors = &observedErrors
 		}
@@ -341,6 +422,12 @@ func summarize(anchor Service, reference, current []trace, end time.Time, skew t
 				p := confirmed[root.ref.TraceID]
 				if p.client.end.After(dep.SupportAt) {
 					dep.SupportAt = p.client.end
+				}
+				if dep.FirstCallerCompletion.IsZero() || p.caller.end.Before(dep.FirstCallerCompletion) {
+					dep.FirstCallerCompletion = p.caller.end
+				}
+				if dep.FirstCalleeCompletion.IsZero() || p.callee.end.Before(dep.FirstCalleeCompletion) {
+					dep.FirstCalleeCompletion = p.callee.end
 				}
 				dep.Support = append(dep.Support, p.caller.ref, p.client.ref, p.callee.ref)
 				addAnomaly(out.Anomalies, p.callee)
@@ -414,12 +501,13 @@ func scopedID(kind string, services ...Service) string {
 
 func addAnomaly(anomalies map[Service]Anomaly, s span) {
 	a := anomalies[s.service]
-	if a.ObservedAt.IsZero() || s.end.Before(a.ObservedAt) {
-		a.ObservedAt = s.end
+	if a.ID == "" {
+		a.operation = s.operation
+		a.instance = s.instance
+	} else {
+		a.operationMixed = a.operationMixed || a.operation != s.operation
+		a.instanceMixed = a.instanceMixed || a.instance != s.instance
 	}
 	a.ID = scopedID("anomaly", s.service)
-	if !slices.Contains(a.References, s.ref) && len(a.References) < 8 {
-		a.References = append(a.References, s.ref)
-	}
 	anomalies[s.service] = a
 }

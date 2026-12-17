@@ -59,37 +59,40 @@ func DefaultConfig() Config {
 
 // RawEvent is an unparsed event entering the native log pipeline.
 type RawEvent struct {
-	Timestamp      time.Time
-	CollectorID    string
-	Hostname       string
-	Service        string
-	Process        string
-	PID            string
-	Level          string
-	Source         string
-	Message        string
-	Fingerprint    string
-	Count          uint64
-	Labels         map[string]string
-	MetricSnapshot map[string]float64
+	Timestamp                time.Time
+	ObservationTimestampOnly bool
+	CollectorID              string
+	Hostname                 string
+	Service                  string
+	Process                  string
+	PID                      string
+	Level                    string
+	Source                   string
+	Message                  string
+	Fingerprint              string
+	Count                    uint64
+	Labels                   map[string]string
+	MetricSnapshot           map[string]float64
 }
 
 // Entry is a normalized and indexed log record.
 type Entry struct {
-	ID          uint64             `json:"id"`
-	Timestamp   time.Time          `json:"timestamp"`
-	CollectorID string             `json:"collector_id,omitempty"`
-	Hostname    string             `json:"hostname,omitempty"`
-	Service     string             `json:"service,omitempty"`
-	Process     string             `json:"process,omitempty"`
-	PID         string             `json:"pid,omitempty"`
-	Level       string             `json:"level,omitempty"`
-	Source      string             `json:"source,omitempty"`
-	Message     string             `json:"message"`
-	Fingerprint string             `json:"fingerprint,omitempty"`
-	Count       uint64             `json:"count"`
-	Labels      map[string]string  `json:"labels,omitempty"`
-	Metrics     map[string]float64 `json:"metrics,omitempty"`
+	ID                 uint64             `json:"id"`
+	Timestamp          time.Time          `json:"timestamp"`
+	SourceTimestamp    time.Time          `json:"source_timestamp,omitzero"`
+	SourceProcessKnown bool               `json:"source_process_known,omitempty"`
+	CollectorID        string             `json:"collector_id,omitempty"`
+	Hostname           string             `json:"hostname,omitempty"`
+	Service            string             `json:"service,omitempty"`
+	Process            string             `json:"process,omitempty"`
+	PID                string             `json:"pid,omitempty"`
+	Level              string             `json:"level,omitempty"`
+	Source             string             `json:"source,omitempty"`
+	Message            string             `json:"message"`
+	Fingerprint        string             `json:"fingerprint,omitempty"`
+	Count              uint64             `json:"count"`
+	Labels             map[string]string  `json:"labels,omitempty"`
+	Metrics            map[string]float64 `json:"metrics,omitempty"`
 }
 
 // SearchQuery filters indexed logs.
