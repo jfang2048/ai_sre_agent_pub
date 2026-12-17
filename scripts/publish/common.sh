@@ -175,7 +175,8 @@ publish_history_audit() {
     while IFS= read -r email; do
       [[ -n "${email}" ]] || continue
       case "${email}" in
-        *@users.noreply.github.com|*@noreply.github.com) ;;
+        # GitHub's shared commit service address is not a contributor address.
+        noreply@github.com|*@users.noreply.github.com|*@noreply.github.com) ;;
         *)
           # Do not echo the address: the audit itself must not reproduce private data.
           printf 'publish commit-identity violation: non-noreply email present\n' >&2
