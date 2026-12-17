@@ -223,3 +223,23 @@ func TestWaitPairRequiresLocalSynchronousAncestry(t *testing.T) {
 		})
 	}
 }
+
+func TestWaitPairRequiresOneFeasibleClockOffset(t *testing.T) {
+	const skew = 100 * time.Millisecond
+	start := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	end := start.Add(100 * time.Millisecond)
+	tr := trace{
+		"caller": {ref: SpanRef{"trace", "caller"}, service: anchorFixture, instance: "a", kind: 2, start: start, end: end},
+		"client": {ref: SpanRef{"trace", "client"}, service: anchorFixture, instance: "a", kind: 3, parent: "caller", start: start, end: end},
+	}
+	require.Empty(t, pairedCalls(tr, skew), "a database CLIENT alone cannot identify a receiving service")
+
+	server := span{ref: SpanRef{"trace", "server"}, service: Service{"production", "shop", "storage"},
+		instance: "b", kind: 2, parent: "client", start: start.Add(skew), end: end.Add(skew)}
+	tr["server"] = server
+	require.Len(t, pairedCalls(tr, skew), 1, "one offset can align the full SERVER with the CLIENT")
+
+	server.start = start.Add(-skew)
+	tr["server"] = server
+	require.Empty(t, pairedCalls(tr, skew), "opposite offsets at the two endpoints cannot explain a longer SERVER")
+}

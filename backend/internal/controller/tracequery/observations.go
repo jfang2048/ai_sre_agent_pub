@@ -209,8 +209,11 @@ func pairedCalls(tr trace, skew time.Duration) []pairedCall {
 			continue
 		}
 		client, ok := tr[callee.parent]
+		// One clock offset must fit both endpoints. Shifting a longer
+		// server span can never place it inside the client span.
 		if !ok || client.kind != 3 || client.service == callee.service ||
-			callee.start.Add(skew).Before(client.start) || callee.end.After(client.end.Add(skew)) {
+			callee.duration() > client.duration() || callee.start.Add(skew).Before(client.start) ||
+			callee.end.After(client.end.Add(skew)) {
 			continue
 		}
 		if caller, ok := localServerAncestor(tr, client); ok {
